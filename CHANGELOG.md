@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0 — unreleased
+
+- Add the `contra` command (`npm run contra -- …`): `tools`, `schema`, `read`, `prepare`, `confirm` and `auth` for every tool in the live catalog, without a per-tool script.
+- `read` runs only tools Contra annotates as read-only. `prepare` and `confirm` accept only tools with the matching suffix, and `confirm` also needs `--approved`.
+- Tool failures expose Contra's validation text through the non-enumerable `error.toolContent`; `error.message` still omits it.
+- The package can be installed as a Git dependency: it declares `bin` and `exports`.
+
 ## 1.1.0 — unreleased
 
 - Document native remote OAuth for Codex, Claude Code/Desktop and Cursor. Remove the incorrect stdio launcher and static-token default; stop modifying global editor configuration.

@@ -1,10 +1,11 @@
 {
   "name": "contra-mcp-starter",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Zero-dependency starter kit and toolkit for automating your Contra profile, services, and portfolio case studies using Model Context Protocol (MCP) and AI coding agents.",
   "type": "module",
   "main": "scripts/contra-client.mjs",
   "scripts": {
+    "contra": "node scripts/cli.mjs",
     "auth": "node scripts/auth.mjs",
     "whoami": "node scripts/examples/whoami.mjs",
     "services": "node scripts/examples/inspect-services.mjs",
@@ -30,5 +31,12 @@
   "license": "MIT",
   "engines": {
     "node": ">=18.20.0"
+  },
+  "exports": {
+    ".": "./scripts/contra-client.mjs",
+    "./auth": "./scripts/auth.mjs"
+  },
+  "bin": {
+    "contra": "scripts/cli.mjs"
   }
 }

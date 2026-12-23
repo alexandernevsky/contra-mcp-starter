@@ -3,7 +3,7 @@ import { fetchJson, readRpcResponse, withTimeout } from './http.mjs';
 
 export const MCP_URL = 'https://contra.com/mcp';
 export const TOKEN_URL = 'https://contra.com/api/mcp/oauth/token';
-export const CLIENT_VERSION = '1.1.0';
+export const CLIENT_VERSION = '1.2.0';
 const SUPPORTED_VERSIONS = ['2025-03-26', '2025-06-18', '2025-11-25'];
 const READ_TOOLS = new Set(['whoami', 'list_services', 'list_portfolio_projects']);
 const refreshes = new Map();
@@ -140,7 +140,13 @@ export class ContraClient {
     }
     await this.initialize({ retryOn401 });
     const result = await this.send('tools/call', { name, arguments: args }, { retryOn401 });
-    if (!result || result.isError) throw new Error(`Contra tool ${name} failed. Response content omitted to protect account data.`);
+    if (!result || result.isError) {
+      const error = new Error(`Contra tool ${name} failed. Response content omitted to protect account data.`);
+      // Non-enumerable, so loggers do not serialize it; read it explicitly to see validation errors.
+      const toolContent = result?.content?.filter((item) => item.type === 'text').map((item) => item.text).join('\n');
+      if (toolContent) Object.defineProperty(error, 'toolContent', { value: toolContent, enumerable: false });
+      throw error;
+    }
     if (result.structuredContent !== undefined) return result.structuredContent;
     const text = result.content?.find((item) => item.type === 'text')?.text;
     if (text !== undefined) { try { return JSON.parse(text); } catch { return text; } }

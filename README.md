@@ -94,6 +94,20 @@ const me = await client.callTool('whoami');
 
 The transport initializes MCP, sends the initialized notification, propagates session IDs and negotiated protocol versions, and accepts JSON or SSE. It requests protocol `2025-03-26` and accepts `2025-03-26`, `2025-06-18` and `2025-11-25`. Unsupported versions fail explicitly. Requests have a 30-second timeout covering headers and body, and a 16 MiB response limit. This is a bounded tools client, not a general MCP host with sampling, elicitation or persistent server-push support.
 
+### Work with any Contra tool
+
+`npm run contra -- COMMAND` works with the whole live catalog, so no script is needed per tool:
+
+```bash
+npm run contra -- tools portfolio                          # find tools by name or description
+npm run contra -- schema TOOL                              # live input schema
+npm run contra -- read TOOL '{"username":"you"}'           # only tools Contra marks read-only
+npm run contra -- prepare SOMETHING_prepare @draft.json    # creates a server draft, prints the preview
+npm run contra -- confirm SOMETHING_confirm @confirm.json --approved
+```
+
+`--approved` states that the owner approved that exact preview. It is a reminder for the caller, not proof of approval. When Contra rejects arguments, the CLI prints its validation text to stderr.
+
 ## Prepare, review, then confirm
 
 Contra documents a two-step mutation flow and a 15-minute draft lifetime. A prepare call creates server-side draft state; it is **not an offline dry run**. A request to inspect or test does not authorize prepare, confirm, publishing, messaging or payments.
