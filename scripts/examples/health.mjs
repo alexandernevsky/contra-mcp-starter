@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 import { ContraClient } from '../contra-client.mjs';
+import { safeText } from '../result.mjs';
+const print = (line) => console.log(safeText(line));
+
 try {
   const client = new ContraClient();
   const initialization = await client.initialize();
@@ -12,6 +15,6 @@ try {
   if (!username) throw new Error('whoami did not identify the account.');
   const services = await client.callTool('list_services', { username });
   const portfolio = await client.callTool('list_portfolio_projects', { username, includeDrafts: false, limit: 10 });
-  if (!Array.isArray(services?.services) || !Array.isArray(portfolio?.projects)) throw new Error('Unexpected services/portfolio response shape.');
-  console.log(JSON.stringify({ checkedAt: new Date().toISOString(), protocolVersion: initialization.protocolVersion, toolCount: tools.length, identityVerified: true, servicesReturned: services.services.length, publishedProjectsReturned: portfolio.projects.length, portfolioLimit: 10, contentMutations: 0 }, null, 2));
-} catch (error) { console.error(error.message); process.exitCode = 1; }
+  if (!Array.isArray(services?.services) || !Array.isArray(portfolio?.projects) || portfolio.projects.some((item) => item.isDraft)) throw new Error('Unexpected services/portfolio response shape.');
+  print(JSON.stringify({ checkedAt: new Date().toISOString(), protocolVersion: initialization.protocolVersion, toolCount: tools.length, identityVerified: true, servicesReturned: services.services.length, publishedProjectsReturned: portfolio.projects.length, portfolioLimit: 10, contentMutations: 0 }, null, 2));
+} catch (error) { console.error(safeText(error.message)); process.exitCode = 1; }

@@ -6,8 +6,8 @@ const blocks = (result) => (Array.isArray(result?.content) ? result.content : []
 // Convenient SDK view. Falls back to the whole result instead of dropping text.
 export function primaryValue(result) {
   if (result.structuredContent !== undefined) return result.structuredContent;
-  const texts = blocks(result).filter((item) => item.type === 'text');
-  return texts.length === 1 ? parsed(texts[0].text) : result;
+  const texts = blocks(result);
+  return texts.length === 1 && texts[0]?.type === 'text' ? parsed(texts[0].text) : result;
 }
 
 function describe(item) {
@@ -26,6 +26,10 @@ function describe(item) {
 // (an image, a blob, an unknown type) cannot be shown in a terminal.
 export function completeValue(result) {
   const items = blocks(result);
+  if ((result.content !== undefined && !Array.isArray(result.content)) ||
+      items.some((item) => !item || (item.type === 'text' && typeof item.text !== 'string'))) {
+    throw new Error('Malformed tool content. Inspect account state before retrying.');
+  }
   const { structuredContent } = result;
   const values = items.map((item) => (item.type === 'text' ? parsed(item.text) : undefined));
   if (structuredContent !== undefined && values.every((value) => isDeepStrictEqual(value, structuredContent))) {

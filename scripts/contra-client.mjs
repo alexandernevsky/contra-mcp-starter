@@ -1,8 +1,9 @@
 import path from 'node:path';
-import { assertWritable, readToken, resolveTokenPath, writeToken } from './token-store.mjs';
-import { fetchJson, readRpcResponse, withTimeout } from './http.mjs';
-import { isTrustedEndpoint, MCP_URL, TOKEN_URL, tokenFields } from './oauth.mjs';
-import { READ_TOOLS, toolStep } from './policy.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { assertWritable, loginKey, readToken, resolveTokenPath, writeToken } from './token-store.mjs';
+import { discard, fetchJson, readRpcResponse, withTimeout } from './http.mjs';
+import { MCP_URL, TOKEN_URL, tokenFields } from './oauth.mjs';
+import { READ_TOOLS, isReadName } from './policy.mjs';
 import { primaryValue } from './result.mjs';
 
 export { MCP_URL, TOKEN_URL };
@@ -30,32 +31,37 @@ export async function refreshAccessToken({ tokenPath = getTokenPath(), fetchImpl
 async function refresh(file, fetchImpl, timeoutMs) {
   const previous = readToken(file);
   if (!previous.refresh_token || !previous.client_id) throw new Error('Missing refresh token or client ID. Run the auth command to reconnect.');
+  if (previous.resource !== undefined && previous.resource !== MCP_URL) throw new Error('Unexpected OAuth resource. Reconnect.');
   assertWritable(file);
   const body = { grant_type: 'refresh_token', client_id: previous.client_id, refresh_token: previous.refresh_token };
   // Logins saved before 1.2.0 were not bound to a resource, so do not add one to them.
   if (previous.resource === MCP_URL) body.resource = MCP_URL;
   let data;
   try {
-    data = await fetchJson(fetchImpl, isTrustedEndpoint(previous.token_endpoint) ? previous.token_endpoint : TOKEN_URL, {
+    data = await fetchJson(fetchImpl, TOKEN_URL, {
       method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body).toString(),
     }, timeoutMs, 'Token refresh');
   } catch (error) {
     // Another process may have rotated the token first; its saved result is usable.
-    const current = readToken(file).access_token;
-    if (current !== previous.access_token) return current;
+    const current = readToken(file);
+    if (loginKey(current) === loginKey(previous) && current.access_token !== previous.access_token) return current.access_token;
     throw error;
   }
   const { expires_at, expires_in, ...kept } = previous;
   const next = { ...kept, ...tokenFields(data, 'Token refresh'), updated_at: new Date().toISOString() };
+  if (!isDeepStrictEqual(readToken(file), previous)) throw new Error('Login changed during refresh. Newer credentials preserved.');
   writeToken(file, next);
   return next.access_token;
 }
 
 export class ContraClient {
   // accessToken keeps a credential in memory only: it is never saved or refreshed.
-  constructor({ tokenPath, accessToken, fetchImpl = fetch, timeoutMs = 30000 } = {}) {
-    this.tokenPath = tokenPath;
-    this.accessToken = accessToken;
+  #accessToken;
+  constructor(options = {}) {
+    const { tokenPath, accessToken, fetchImpl = fetch, timeoutMs = 30000 } = options;
+    if (Object.hasOwn(options, 'accessToken') && (typeof accessToken !== 'string' || !accessToken.trim())) throw new Error('Invalid in-memory access token.');
+    this.tokenPath = tokenPath == null ? undefined : path.resolve(tokenPath);
+    this.#accessToken = accessToken;
     this.fetch = fetchImpl;
     this.timeoutMs = timeoutMs;
     this.nextId = 0;
@@ -64,21 +70,25 @@ export class ContraClient {
   }
 
   currentToken() {
-    if (this.accessToken) return this.accessToken;
+    if (this.#accessToken) return this.#accessToken;
     // Fix the file on first use, so one session never mixes two accounts.
     this.tokenPath ??= resolveTokenPath();
-    return readToken(this.tokenPath).access_token;
+    const data = readToken(this.tokenPath);
+    this.login ??= loginKey(data);
+    if (loginKey(data) !== this.login) throw new Error('Contra login changed. Create a new client and verify the account.');
+    return data.access_token;
   }
 
   // Returns a token that differs from the rejected one.
   async renewToken(rejected) {
-    if (this.accessToken) throw new Error('Contra MCP HTTP 401. The supplied access token was rejected.');
+    if (this.#accessToken) throw new Error('Contra MCP HTTP 401. The supplied access token was rejected.');
     const current = this.currentToken();
-    return current !== rejected ? current : refreshAccessToken({ tokenPath: this.tokenPath, fetchImpl: this.fetch, timeoutMs: this.timeoutMs });
+    if (current === rejected) await refreshAccessToken({ tokenPath: this.tokenPath, fetchImpl: this.fetch, timeoutMs: this.timeoutMs });
+    return this.currentToken();
   }
 
   // `replay: false` marks a request that must be sent at most once.
-  async send(method, params, { notification = false, retryOn401 = true, replay = true } = {}) {
+  async send(method, params, { notification = false, retryOn401 = true, replay = method !== 'tools/call' } = {}) {
     const id = notification ? undefined : ++this.nextId;
     const message = { jsonrpc: '2.0', method, ...(params === undefined ? {} : { params }), ...(notification ? {} : { id }) };
     const token = this.currentToken();
@@ -107,9 +117,9 @@ export class ContraClient {
           }, body: JSON.stringify(message),
         });
       } catch { throw new Error('Contra MCP network request failed. No tool call was automatically replayed.'); }
-      if (response.status === 401) { await response.body?.cancel(); return { unauthorized: true }; }
+      if (response.status === 401) { discard(response.body); return { unauthorized: true }; }
       if (!response.ok) {
-        await response.body?.cancel();
+        discard(response.body);
         if (response.status === 404 && session?.id) {
           // A late 404 for an old session must not drop a newer one.
           if (this.session === session) { this.session = undefined; this.initializing = undefined; }
@@ -118,12 +128,13 @@ export class ContraClient {
         throw new Error(`Contra MCP HTTP ${response.status}. Inspect the account state before retrying a mutation.`);
       }
       if (message.id === undefined) {
-        await response.body?.cancel();
+        discard(response.body);
         if (response.status !== 202 && response.status !== 204) throw new Error('MCP notification was not acknowledged.');
         return {};
       }
-      const payload = await readRpcResponse(response, message.id);
-      if (message.method === 'initialize') {
+      const payload = await readRpcResponse(response, message.id, signal);
+      // A custom fetch may return after abort, when another handshake already succeeded.
+      if (message.method === 'initialize' && !signal.aborted) {
         this.session = { id: response.headers.get('mcp-session-id') ?? undefined, protocolVersion: payload.result?.protocolVersion };
       }
       return { payload };
@@ -182,7 +193,8 @@ export class ContraClient {
   async callToolRaw(name, args = {}, { allowMutation = false, reviewedRead = false, retryOn401 = true } = {}) {
     // An explicit allowlist is intentional: names and annotations alone cannot
     // prove a new tool is read-only. Review the live schema before opting in.
-    const read = READ_TOOLS.has(name) || (reviewedRead === true && toolStep(name) === 'other');
+    if (allowMutation === true && reviewedRead === true) throw new Error('Conflicting tool permissions.');
+    const read = READ_TOOLS.has(name) || (reviewedRead === true && isReadName(name));
     if (!read && allowMutation !== true) {
       throw new Error('Tool is outside the read-only allowlist. Review its schema and obtain approval before setting allowMutation: true.');
     }
@@ -195,7 +207,7 @@ export class ContraClient {
     if (!result || result.isError) {
       const error = new Error(`Contra tool ${name} failed. Response content omitted to protect account data.`);
       // Non-enumerable, so loggers do not serialize it; read it explicitly to see validation errors.
-      const toolContent = result?.content?.filter((item) => item.type === 'text').map((item) => item.text).join('\n');
+      const toolContent = Array.isArray(result?.content) && result.content.filter((item) => item?.type === 'text' && typeof item.text === 'string').map((item) => item.text).join('\n');
       if (toolContent) Object.defineProperty(error, 'toolContent', { value: toolContent, enumerable: false });
       throw error;
     }
@@ -208,7 +220,7 @@ export class ContraClient {
 
   // A mutation is sent once, so renew a nearly expired login before it rather than after a 401.
   async renewIfExpiring() {
-    if (this.accessToken || !this.tokenPath) return;
+    if (this.#accessToken || !this.tokenPath) return;
     const { access_token, refresh_token, expires_at } = readToken(this.tokenPath);
     if (refresh_token && Date.parse(expires_at) < Date.now() + EXPIRY_MARGIN_MS) await this.renewToken(access_token);
   }
@@ -219,7 +231,7 @@ export function callContraTool(name, args = {}, options = {}) {
   // Preserve the old third-argument retry flag for read calls.
   return defaultClient.callTool(name, args, typeof options === 'boolean' ? { retryOn401: options } : options);
 }
-export function listTools() { return defaultClient.listTools(); }
+export function listTools(options) { return defaultClient.listTools(options); }
 export function whoami() { return callContraTool('whoami'); }
 export function listServices(username) { return callContraTool('list_services', { username }); }
 export function listPortfolioProjects(username, options = {}) {

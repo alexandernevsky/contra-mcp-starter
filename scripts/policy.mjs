@@ -3,7 +3,11 @@
 // Reviewed reads the SDK allows without any opt-in.
 export const READ_TOOLS = new Set(['whoami', 'list_services', 'list_portfolio_projects']);
 
-const READ_NAME = /(^|_)(get|list|search|resolve)_/;
+const READ_NAME = /^(get|list|search|resolve)_[a-z0-9_]+$/;
+
+export function isReadName(name) {
+  return typeof name === 'string' && toolStep(name) === 'other' && (READ_TOOLS.has(name) || READ_NAME.test(name));
+}
 
 // 'prepare' | 'confirm' | 'other', from the name alone.
 export function toolStep(name) { return /_(prepare|confirm)$/.exec(name)?.[1] ?? 'other'; }
@@ -14,5 +18,5 @@ export function toolKind({ name, annotations }) {
   const step = toolStep(name);
   if (step !== 'other') return step;
   if (annotations?.readOnlyHint !== true || annotations.destructiveHint === true) return 'other';
-  return READ_TOOLS.has(name) || READ_NAME.test(name) ? 'read' : 'other';
+  return isReadName(name) ? 'read' : 'other';
 }

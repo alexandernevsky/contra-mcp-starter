@@ -11,6 +11,8 @@
     "services": "node scripts/examples/inspect-services.mjs",
     "projects": "node scripts/examples/inspect-projects.mjs",
     "test": "node --test",
+    "check:privacy": "node checks/privacy.mjs",
+    "verify:release": "node --test checks/release.mjs",
     "tools": "node scripts/examples/list-tools.mjs",
     "health": "node scripts/examples/health.mjs"
   },

@@ -51,7 +51,8 @@ export function parseCommand(argv) {
     if (!item.startsWith('--')) { positionals.push(item); continue; }
     const [flag, ...value] = item.split('=');
     if (!FLAGS[command].includes(flag)) throw new UsageError(`${flag} does not apply to contra ${command}.`);
-    if ((flag === '--expect') !== Boolean(value.join('='))) throw new UsageError(USAGE);
+    if (Object.hasOwn(flags, flag.slice(2))) throw new UsageError('Duplicate option.');
+    if (flag === '--expect' ? !value.join('=').trim() : value.length !== 0) throw new UsageError(USAGE);
     flags[flag.slice(2)] = value.length ? value.join('=') : true;
   }
   const [least, most] = POSITIONALS[command];
@@ -90,8 +91,9 @@ export async function run(argv, { client = new ContraClient(), drafts, log = con
   // Reject everything that can be judged locally before contacting Contra.
   const args = parseArgs(rawArgs);
   if (command === 'confirm') {
-    if (!flags.approved) throw new UsageError('Add --approved only after the account owner approved this exact preview.');
-    if (typeof args.draftId !== 'string' || !args.draftId) throw new UsageError('confirm needs the draftId from the approved preview.');
+    if (flags.approved !== true) throw new UsageError('Add --approved only after the account owner approved this exact preview.');
+    if (Object.hasOwn(args, 'confirm') && args.confirm !== true) throw new UsageError('confirm must be true when supplied.');
+    if (typeof args.draftId !== 'string' || !args.draftId.trim()) throw new UsageError('confirm needs the draftId from the approved preview.');
   }
   const matches = (await client.listTools()).filter((item) => item.name === name);
   if (!matches.length) throw new UsageError(`Contra does not offer a tool named ${name}. Run: contra tools`);
@@ -101,6 +103,9 @@ export async function run(argv, { client = new ContraClient(), drafts, log = con
   assertKind(command, tool);
   assertRequired(tool, args);
 
+  if (command === 'prepare' && name === 'update_productized_service_prepare' && !Object.keys(args).some((key) => key !== 'slug')) {
+    throw new UsageError('Include the service changes as well as the slug.');
+  }
   if (command === 'read') {
     const result = await client.callToolRaw(name, args, { reviewedRead: true });
     const full = completeValue(result);

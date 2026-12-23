@@ -1,16 +1,24 @@
 #!/usr/bin/env node
-// This example deliberately needs a chosen target and an explicit prepare flag.
-// It creates a server-side draft; it is NOT an offline test or read-only health check.
-import { callContraTool } from "../contra-client.mjs";
-const [flag, slug] = process.argv.slice(2);
-if (flag !== '--prepare' || !slug) {
-  console.error('Usage: node scripts/examples/prepare-service-update.mjs --prepare SERVICE_SLUG');
-  console.error('Review the live tool schema first. This creates a Contra draft; it never confirms it.');
-  process.exitCode = 1;
-} else {
-  try {
-    const draft = await callContraTool('update_productized_service_prepare', { slug }, { allowMutation: true });
-    console.log(JSON.stringify(draft, null, 2));
-    console.log('Review every changed field with the owner before any separate confirm call.');
-  } catch (error) { console.error(error.message); process.exitCode = 1; }
+// This creates a real server draft. Use only after reviewing the schema and edits.
+import { parseArgs, run, UsageError } from '../cli.mjs';
+import { safeText } from '../result.mjs';
+import { isMain } from '../runtime.mjs';
+
+export async function prepareServiceUpdate(argv, options) {
+  const [flag, slug, input] = argv;
+  if (argv.length !== 3 || flag !== '--prepare' || !slug?.trim() || slug.startsWith('-')) {
+    throw new UsageError('Usage: node scripts/examples/prepare-service-update.mjs --prepare SERVICE_SLUG @changes.json');
+  }
+  const changes = parseArgs(input);
+  if (Object.hasOwn(changes, 'slug') || !Object.keys(changes).length) {
+    throw new UsageError('Provide at least one reviewed change. Supply the service slug only on the command line.');
+  }
+  await run(['prepare', 'update_productized_service_prepare', JSON.stringify({ slug, ...changes })], options);
+}
+
+if (isMain(import.meta.url)) {
+  prepareServiceUpdate(process.argv.slice(2)).catch((error) => {
+    console.error(safeText(error.message));
+    process.exitCode = error instanceof UsageError ? 2 : 1;
+  });
 }

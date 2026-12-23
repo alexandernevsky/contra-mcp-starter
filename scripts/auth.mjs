@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import http from 'node:http';
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
@@ -7,20 +9,25 @@ import { assertWritable, defaultTokenPath, readToken, writeToken } from './token
 import { fetchJson } from './http.mjs';
 import { ContraClient } from './contra-client.mjs';
 import { draftsPath } from './drafts.mjs';
-import { ISSUER, isTrustedEndpoint, MCP_URL, METADATA_URL, tokenFields } from './oauth.mjs';
+import { ISSUER, isTrustedEndpoint, MCP_URL, METADATA_URL, RESOURCE_METADATA_URL, TOKEN_URL, tokenFields } from './oauth.mjs';
+import { safeText } from './result.mjs';
 import { isMain } from './runtime.mjs';
 
 export { METADATA_URL };
 
 export async function discoverOAuth(fetchImpl = fetch) {
+  const resource = await fetchJson(fetchImpl, RESOURCE_METADATA_URL, {}, 30000, 'OAuth discovery');
+  if (resource?.resource !== MCP_URL || !Array.isArray(resource.authorization_servers) ||
+      !resource.authorization_servers.includes(ISSUER)) throw new Error('Unexpected Contra resource or authorization server.');
   const metadata = await fetchJson(fetchImpl, METADATA_URL, {}, 30000, 'OAuth discovery');
   if (metadata?.issuer !== ISSUER) throw new Error('OAuth metadata names an unexpected issuer.');
   for (const key of ['authorization_endpoint', 'token_endpoint', 'registration_endpoint']) {
     if (!metadata[key]) throw new Error(`Missing OAuth ${key}.`);
     if (!isTrustedEndpoint(metadata[key])) throw new Error('OAuth endpoint must use the trusted https://contra.com origin.');
   }
-  if (!metadata.code_challenge_methods_supported?.includes('S256')) throw new Error('Contra must support PKCE S256.');
-  if (!metadata.token_endpoint_auth_methods_supported?.includes('none')) throw new Error('Public OAuth clients are not supported.');
+  if (metadata.token_endpoint !== TOKEN_URL) throw new Error('Contra token endpoint changed. Verify it before connecting.');
+  if (!Array.isArray(metadata.code_challenge_methods_supported) || !metadata.code_challenge_methods_supported.includes('S256')) throw new Error('Contra must support PKCE S256.');
+  if (!Array.isArray(metadata.token_endpoint_auth_methods_supported) || !metadata.token_endpoint_auth_methods_supported.includes('none')) throw new Error('Public OAuth clients are not supported.');
   return metadata;
 }
 
@@ -54,12 +61,12 @@ export async function listenForCallback({ state, onCode, port = 4567, timeoutMs 
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Security-Policy', "default-src 'none'");
     // Resolves once the page is delivered, so closing the server cannot cut it off.
-    const reply = (status, text) => new Promise((sent) => { res.on('close', sent); res.writeHead(status); res.end(text, sent); });
+    const reply = (status, text) => res.destroyed ? Promise.resolve() : new Promise((sent) => { res.on('close', sent); res.writeHead(status); res.end(text, sent); });
     if (req.headers.host !== new URL(redirectUri).host) return reply(400, 'Invalid callback host.');
     if (req.method !== 'GET') return reply(405, 'Use GET.');
     let url;
     try { url = new URL(req.url, redirectUri); } catch { return reply(400, 'Invalid callback URL.'); }
-    if (url.pathname !== '/callback') return reply(404, 'Not found.');
+    if (url.origin !== new URL(redirectUri).origin || url.pathname !== '/callback') return reply(404, 'Not found.');
     if (consumed) return reply(409, 'Callback already handled.');
     if (url.searchParams.getAll('state').length !== 1 || !stateMatches(url.searchParams.get('state'), state)) {
       return reply(400, 'Invalid OAuth state.');
@@ -109,11 +116,15 @@ export async function openBrowser(url) {
   });
 }
 
-// The username stored with an earlier login in this file, if any.
-function savedUsername(tokenPath) { try { return readToken(tokenPath).username; } catch { return undefined; } }
+function savedLogin(file) {
+  return fs.existsSync(file) ? readToken(file) : undefined;
+}
 
 export async function runAuth({ fetchImpl = fetch, authorize = openBrowser, tokenPath = defaultTokenPath(), port = Number(process.env.PORT ?? 4567), expectedUsername, log = console.log } = {}) {
+  if (expectedUsername !== undefined && (typeof expectedUsername !== 'string' || !expectedUsername.trim())) throw new Error('Invalid expected username.');
+  tokenPath = path.resolve(tokenPath);
   assertWritable(tokenPath);
+  const original = savedLogin(tokenPath);
   const pkce = createPkce();
   const state = crypto.randomBytes(32).toString('base64url');
   let metadata, clientId, username;
@@ -128,14 +139,16 @@ export async function runAuth({ fetchImpl = fetch, authorize = openBrowser, toke
     // Verify in memory. Until this succeeds an earlier login stays untouched.
     const me = await new ContraClient({ accessToken: fields.access_token, fetchImpl }).callTool('whoami');
     username = me?.visitor?.userAccount?.profile?.displayUsername;
-    if (!username) throw new Error('whoami identity could not be verified. Nothing was saved.');
-    const expected = expectedUsername ?? savedUsername(tokenPath);
+    if (typeof username !== 'string' || !username.trim() || safeText(username) !== username || /\s/.test(username)) throw new Error('whoami identity could not be verified. Nothing was saved.');
+    if (!isDeepStrictEqual(savedLogin(tokenPath), original)) throw new Error('Login changed during authorization. Nothing was saved.');
+    const expected = expectedUsername ?? original?.username;
     if (expected && expected !== username) {
       throw new Error(`Signed in as @${username}, but this token file is for @${expected}. Nothing was saved. Use --expect=${username} to switch, or another CONTRA_TOKEN_PATH.`);
     }
     // No global editor config is read or changed. The SDK owns only this file.
-    writeToken(tokenPath, { ...fields, client_id: clientId, token_endpoint: metadata.token_endpoint, resource: MCP_URL, username, created_at: new Date().toISOString() });
+    // Fail before committing a login if the old approvals cannot be cleared.
     fs.rmSync(draftsPath(tokenPath), { force: true });
+    writeToken(tokenPath, { ...fields, client_id: clientId, token_endpoint: metadata.token_endpoint, resource: MCP_URL, username, created_at: new Date().toISOString() });
     return { verified: true };
   } });
   try {
@@ -150,7 +163,7 @@ export async function runAuth({ fetchImpl = fetch, authorize = openBrowser, toke
     url.search = new URLSearchParams({ response_type: 'code', client_id: clientId, redirect_uri: callback.redirectUri, scope: 'mcp:tools', code_challenge: pkce.challenge, code_challenge_method: 'S256', state, resource: MCP_URL }).toString();
     log('Authorize Contra in your browser. Waiting for the local callback.');
     // Some launchers exit only when the browser does, so do not wait for them.
-    const opening = authorize(url.href).then((opened) => {
+    const opening = Promise.resolve(authorize(url.href)).then((opened) => {
       if (!opened) log(`Open this authorization URL locally: ${url.href}`);
       return callback.received;
     });
@@ -161,5 +174,5 @@ export async function runAuth({ fetchImpl = fetch, authorize = openBrowser, toke
 }
 
 if (isMain(import.meta.url)) {
-  runAuth().catch((error) => { console.error(error.message); process.exitCode = 1; });
+  runAuth().catch((error) => { console.error(safeText(error.message)); process.exitCode = 1; });
 }

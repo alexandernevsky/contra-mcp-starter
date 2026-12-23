@@ -15,21 +15,38 @@ export async function withTimeout(timeoutMs, operation) {
   } finally { clearTimeout(timer); }
 }
 
-async function readText(response) {
+// Discard without waiting for a hostile or stalled body to acknowledge cancellation.
+export function discard(body) {
+  try { body?.cancel().catch(() => {}); } catch { /* already closed */ }
+}
+
+async function readChunk(reader) {
+  try { return await reader.read(); }
+  catch { throw new Error('Contra response stream failed (body omitted). Inspect account state before retrying a mutation.'); }
+}
+
+async function readText(response, signal) {
   if (!response.body) throw new Error('Empty HTTP response.');
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let text = '', bytes = 0;
+  const cancel = () => discard(reader);
+  signal?.addEventListener('abort', cancel, { once: true });
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      signal?.throwIfAborted();
+      const { value, done } = await readChunk(reader);
       if (done) break;
       bytes += value.byteLength;
       if (bytes > MAX_BYTES) throw new Error('HTTP response exceeds size limit.');
       text += decoder.decode(value, { stream: true });
     }
     return text + decoder.decode();
-  } finally { reader.cancel().catch(() => {}); }
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    discard(reader);
+    reader.releaseLock();
+  }
 }
 
 function parseJson(text) {
@@ -43,10 +60,10 @@ export async function fetchJson(fetchImpl, url, options, timeoutMs = 30000, labe
     try { response = await fetchImpl(url, { ...options, redirect: 'error', signal }); }
     catch { throw new Error(`${label} network request failed.`); }
     if (!response.ok) {
-      await response.body?.cancel();
+      discard(response.body);
       throw new Error(`${label} failed (HTTP ${response.status}; body omitted).`);
     }
-    return parseJson(await readText(response));
+    return parseJson(await readText(response, signal));
   });
 }
 
@@ -62,14 +79,14 @@ function responseForId(payload, id) {
   return payload;
 }
 
-export async function readRpcResponse(response, id) {
+export async function readRpcResponse(response, id, signal) {
   const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
   if (type === 'application/json') {
-    const result = responseForId(parseJson(await readText(response)), id);
+    const result = responseForId(parseJson(await readText(response, signal)), id);
     if (!result) throw new Error('JSON-RPC response ID does not match request.');
     return result;
   }
-  if (type !== 'text/event-stream') { await response.body?.cancel(); throw new Error('Unsupported MCP response content type.'); }
+  if (type !== 'text/event-stream') { discard(response.body); throw new Error('Unsupported MCP response content type.'); }
   if (!response.body) throw new Error('Empty MCP stream.');
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -83,9 +100,12 @@ export async function readRpcResponse(response, id) {
     if (value.startsWith('data:')) data.push(value.slice(5).replace(/^ /, ''));
     return undefined;
   }
+  const cancel = () => discard(reader);
+  signal?.addEventListener('abort', cancel, { once: true });
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      signal?.throwIfAborted();
+      const { value, done } = await readChunk(reader);
       bytes += value?.byteLength ?? 0;
       if (bytes > MAX_BYTES) throw new Error('MCP stream exceeds size limit.');
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
@@ -110,5 +130,9 @@ export async function readRpcResponse(response, id) {
         throw new Error('MCP stream ended without the requested response.');
       }
     }
-  } finally { reader.cancel().catch(() => {}); }
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    discard(reader);
+    reader.releaseLock();
+  }
 }

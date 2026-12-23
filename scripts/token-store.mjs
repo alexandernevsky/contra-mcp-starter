@@ -14,7 +14,7 @@ export function userTokenPath(env = process.env) {
   const base = process.platform === 'win32'
     ? env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
     : env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
-  return path.join(base, 'contra-mcp-starter', 'contra_token.json');
+  return path.resolve(base, 'contra-mcp-starter', 'contra_token.json');
 }
 
 export function isInstalled(root = ROOT_DIR) { return root.split(path.sep).includes('node_modules'); }
@@ -34,11 +34,21 @@ export function resolveTokenPath() {
   throw new Error('Contra token not found. Run the auth command for the SDK, or connect your AI client directly with OAuth.');
 }
 
+// A refresh changes bearer credentials, but never the login that owns a session.
+export function loginKey(data) {
+  const identity = JSON.stringify([data.client_id, data.username, data.created_at, data.resource,
+    data.client_id ? null : data.access_token]);
+  return crypto.createHash('sha256').update(identity).digest('hex');
+}
+
 export function readToken(tokenPath) {
+  if (!fs.lstatSync(tokenPath, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error('Cannot read Contra token file. Expected a regular file.');
+  }
   let data;
   try { data = JSON.parse(fs.readFileSync(tokenPath, 'utf8')); }
   catch { throw new Error('Cannot read Contra token file. Reconnect or check CONTRA_TOKEN_PATH.'); }
-  if (typeof data?.access_token !== 'string' || !data.access_token) throw new Error('Contra token file has no access token.');
+  if (typeof data?.access_token !== 'string' || !data.access_token.trim()) throw new Error('Contra token file has no access token.');
   return data;
 }
 

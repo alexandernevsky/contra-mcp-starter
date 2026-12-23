@@ -74,15 +74,13 @@ npm run projects
 
 `auth` changes authorization state: run it only when you intend to connect the SDK. It uses PKCE S256, a random checked state and a five-minute callback window. It listens on `127.0.0.1:4567`; set `PORT` to another port (or `0` for an available port) if needed. Success is reported only after token exchange and `whoami` verification. It never edits global Codex, Antigravity or other editor configuration.
 
-SDK credentials resolve in this order:
+Use `npm run contra -- auth --expect=USERNAME` (without `@`) to select an account. The SDK checks the protected resource, authorization server and callback issuer, then verifies `whoami` in memory before replacing the saved login. An existing saved username is the default expectation. A successful new login invalidates old draft receipts.
 
-1. `CONTRA_TOKEN_PATH`, if set (an explicit missing file is an error).
-2. `contra_token.json` in this checkout.
-3. The legacy `~/.gemini/config/contra_token.json`, if present.
+`CONTRA_TOKEN_PATH` overrides all other paths. An explicit missing path fails on read. A checkout saves new logins in `contra_token.json` at the repository root. Installed packages use `$XDG_CONFIG_HOME/contra-mcp-starter/contra_token.json` (normally `~/.config/contra-mcp-starter/contra_token.json`), or `%APPDATA%/contra-mcp-starter/contra_token.json` on Windows. Installed copies can still read an old package-local file if the user file is missing. Both modes check `~/.gemini/config/contra_token.json` last. Before reinstalling, move any credentials from `node_modules` to a protected location and set `CONTRA_TOKEN_PATH` if needed.
 
-`auth` writes to `CONTRA_TOKEN_PATH` or this checkout's `contra_token.json`. Atomic writes use mode `0600` on POSIX. Windows users should restrict the file's ACL. Keep credentials out of Git, chat, screenshots and backups shared with others. The token file is plain text, not a credential vault. No tokens are copied from a native AI client's credential store.
+Credentials are plaintext. Writes are atomic with mode `0600` on POSIX. Restrict the file ACL on Windows. Use **one process per token file**. Refreshes coalesce within one process. Editor credentials are managed separately.
 
-The SDK refreshes after one HTTP 401 and retries that request once. Refresh failures preserve the existing file and require a new authorized login. Concurrent refreshes are coalesced within one process; use **one process per token file**, since cross-process refresh rotation is not coordinated. Old editor Bearer headers are not updated. The client does not replay requests after 429, network errors, timeouts or 5xx responses: inspect the account before retrying a write with an uncertain outcome.
+After a 401 the SDK may renew a token and retry a read once. A 404 with a session ID allows one read retry in a new session. When possible the SDK renews a token with less than a minute left before sending a write. **The write itself is never replayed automatically.** Check the target after network errors, timeouts, 429 or 5xx responses before considering another write.
 
 ```js
 import { ContraClient } from './scripts/contra-client.mjs';
@@ -94,25 +92,27 @@ const me = await client.callTool('whoami');
 
 The transport initializes MCP, sends the initialized notification, propagates session IDs and negotiated protocol versions, and accepts JSON or SSE. It requests protocol `2025-03-26` and accepts `2025-03-26`, `2025-06-18` and `2025-11-25`. Unsupported versions fail explicitly. Requests have a 30-second timeout covering headers and body, and a 16 MiB response limit. This is a bounded tools client, not a general MCP host with sampling, elicitation or persistent server-push support.
 
-### Work with any Contra tool
+### Work with the Contra catalog
 
-`npm run contra -- COMMAND` works with the whole live catalog, so no script is needed per tool:
+Use `tools` and `schema` for discovery. For `read` the CLI requires `readOnlyHint: true`, no `destructiveHint: true` and either one of the three reviewed names below or a `get_`, `list_`, `search_` or `resolve_` prefix. Review the tool's semantics before use.
 
 ```bash
 npm run contra -- tools portfolio                          # find tools by name or description
 npm run contra -- schema TOOL                              # live input schema
-npm run contra -- read TOOL '{"username":"you"}'           # only tools Contra marks read-only
-npm run contra -- prepare SOMETHING_prepare @draft.json    # creates a server draft, prints the preview
-npm run contra -- confirm SOMETHING_confirm @confirm.json --approved
+npm run contra -- read TOOL '{"username":"you"}' --full
+npm run contra -- prepare SOMETHING_prepare @.private/draft.json    # creates a server draft, prints the preview
+npm run contra -- confirm SOMETHING_confirm @.private/confirm.json --approved
 ```
 
-`--approved` states that the owner approved that exact preview. It is a reminder for the caller, not proof of approval. When Contra rejects arguments, the CLI prints its validation text to stderr.
+`--full` prints all displayable blocks. `--show-error` reveals up to 4000 characters of tool error text, which can include account data. Keep local JSON inputs under `.private/`.
+
+`confirm` requires `--approved`, `draftId` and the live schema's required fields. Set `confirm` to `true` if supplied. The CLI accepts only a complete preview printed by its own `prepare` for the same login and paired tool. The adjacent `*.drafts.json` stores hashes and expiry times only. Receipts expire after at most 15 minutes or earlier at `expiresAt` and are consumed before the confirmation attempt. Obtain the owner's approval of the exact preview first. The CLI cannot verify human consent.
 
 ## Prepare, review, then confirm
 
 Contra documents a two-step mutation flow and a 15-minute draft lifetime. A prepare call creates server-side draft state; it is **not an offline dry run**. A request to inspect or test does not authorize prepare, confirm, publishing, messaging or payments.
 
-`callTool` / `callContraTool` permit only `whoami`, `list_services` and `list_portfolio_projects` by default. Any other tool requires `{ allowMutation: true }`. This is a caller opt-in guard, not proof of human approval or a security sandbox. The underlying transport and native AI clients are not governed by that SDK allowlist.
+The SDK defaults to `whoami`, `list_services` and `list_portfolio_projects`. Use `{ reviewedRead: true }` only for another reviewed read with a matching name. Direct SDK callers must check the schema and annotations themselves. Writes require `{ allowMutation: true }`. Use `callToolRaw` for every block. `callTool` prefers structured content or a single text block. Direct SDK calls and native editors do not use CLI receipts.
 
 For an owner-authorized update:
 
@@ -125,7 +125,7 @@ For an owner-authorized update:
 Preparation example (arguments come from the live schema and the owner's request):
 
 ```js
-const draft = await client.callTool(
+const draft = await client.callToolRaw(
   'update_productized_service_prepare',
   reviewedUpdateArguments,
   { allowMutation: true },
@@ -134,7 +134,7 @@ console.log(draft); // Review locally; do not put account data into public logs.
 // Stop here for review. There is deliberately no automatic confirm call.
 ```
 
-The standalone [prepare example](scripts/examples/prepare-service-update.mjs) requires `--prepare SERVICE_SLUG`, never selects the first service and never confirms. An empty update may be rejected by the current schema; it is not a health check.
+Run the [service example](scripts/examples/prepare-service-update.mjs) with `--prepare SERVICE_SLUG @.private/changes.json`. Include at least one change and omit `slug` from JSON. The example stops after preview.
 
 Treat arrays and content blocks as full replacements unless the current schema says otherwise. Preserve omitted data and stable entity IDs. Templates contain example copy and prices, not facts or permission to publish them.
 
@@ -144,7 +144,11 @@ The official [Contra MCP page](https://contra.com/features/mcp) describes profil
 
 Claims about video covers, profile tags, slug formats and editing community posts also need live-schema verification. The original toolkit observed restrictions in these areas; do not assume a missing capability forever, invent an API, or silently fall back to browser writes.
 
-See [verification notes](docs/VERIFICATION.md) for the dated evidence and limitations. `npm test` is offline; `npm run health` is a separate live read-only check and returns only counts and verification flags. `npm run projects` includes draft projects and returns at most 25 entries; health checks published projects only, up to 10. Neither claims a complete portfolio export.
+See [verification notes](docs/VERIFICATION.md) for the dated evidence and limitations. `npm test` is offline; `npm run health` is a separate live read-only check and returns only counts and verification flags. `npm run projects` requests published projects with a limit of 25. Add `-- --include-drafts` to include drafts. Health requests up to 10.
+
+### Before pushing
+
+In a full checkout run `npm run check:privacy` for the index and HEAD history and `npm run verify:release` for offline packaging, installation and local Git push tests. The optional `.githooks/pre-push` checks paths in the history of proposed branches and tags. In a dedicated clone without existing hooks, enable it with `git config --local core.hooksPath .githooks`. With existing hooks, integrate the check into the chain with the same Git input. Review the contents of allowed files and commit messages separately.
 
 - [Agent rules](AGENTS.md)
 - [English prompts](PROMPTS.md) / [Russian prompts](PROMPTS.ru.md)

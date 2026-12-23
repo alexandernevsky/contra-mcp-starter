@@ -6,6 +6,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { createPkce, discoverOAuth, listenForCallback, runAuth } from '../scripts/auth.mjs';
 
+const resource = { resource: 'https://contra.com/mcp', authorization_servers: ['https://contra.com/api'] };
+const discover = (server, descriptor = resource) => discoverOAuth(async (url) =>
+  json(url.endsWith('oauth-protected-resource/mcp') ? descriptor : server));
 const metadata = {
   issuer: 'https://contra.com/api',
   authorization_endpoint: 'https://contra.com/api/mcp/oauth/authorize',
@@ -23,9 +26,9 @@ test('PKCE uses a random verifier and matching SHA-256 challenge', () => {
 });
 
 test('OAuth discovery rejects cross-origin endpoints and missing S256', async () => {
-  assert.deepEqual(await discoverOAuth(async () => json(metadata)), metadata);
-  await assert.rejects(discoverOAuth(async () => json({ ...metadata, token_endpoint: 'https://example.com/token' })), /trusted/);
-  await assert.rejects(discoverOAuth(async () => json({ ...metadata, code_challenge_methods_supported: ['plain'] })), /S256/);
+  assert.deepEqual(await discover(metadata), metadata);
+  await assert.rejects(discover({ ...metadata, token_endpoint: 'https://example.com/token' }), /trusted/);
+  await assert.rejects(discover({ ...metadata, code_challenge_methods_supported: ['plain'] }), /S256/);
 });
 
 test('callback binds loopback; invalid state, host, path and method do not consume the login', async (t) => {
@@ -71,6 +74,7 @@ test('full OAuth flow uses matching redirect/state/PKCE and verifies whoami with
   let registration, authUrl, tokenCalls = 0;
   const messages = [];
   const fetchImpl = async (url, options) => {
+    if (url.endsWith('oauth-protected-resource/mcp')) return json(resource);
     if (url.includes('oauth-authorization-server')) return json(metadata);
     if (url.endsWith('/register')) { registration = JSON.parse(options.body); return json({ client_id: 'fixture-client' }); }
     if (url.endsWith('/token')) {
@@ -118,4 +122,66 @@ test('duplicate valid callback cannot exchange the code twice', async (t) => {
   release();
   assert.equal((await first).status, 200); await callback.received;
   assert.equal(calls, 1);
+});
+
+test('issuer, metadata and PKCE checks reject malformed discovery data before registration', async () => {
+  await assert.rejects(discover(metadata, { ...resource, resource: 'https://contra.com/other' }), /resource/);
+  await assert.rejects(discover(metadata, { ...resource, authorization_servers: [] }), /server/);
+  for (const override of [
+    { token_endpoint: 'https://contra.com/other' },
+    { issuer: 'https://contra.com' }, { token_endpoint: 'blob:https://contra.com/dummy' },
+    { authorization_endpoint: 'https://other.example/auth' },
+    { token_endpoint_auth_methods_supported: 'none' }, { code_challenge_methods_supported: 'S256' },
+  ]) await assert.rejects(discover({ ...metadata, ...override }));
+});
+
+test('failed login never replaces the old file, and rejected issuers never reach token exchange', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'contra-login-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tokenPath = path.join(dir, 'old.json');
+  const old = JSON.stringify({ access_token: 'old', username: 'owner' });
+  const changed = JSON.stringify({ access_token: 'changed', username: 'owner' });
+  for (const [issuers, advertised, user, expected, concurrent] of [
+    [['https://other.example'], false, 'owner', /issuer/],
+    [[''], false, 'owner', /issuer/],
+    [[metadata.issuer, metadata.issuer], false, 'owner', /issuer/],
+    [[], true, 'owner', /issuer/],
+    [[metadata.issuer], true, null, /identity/],
+    [[], false, 'different', /signed in/i],
+    [[], false, 'owner', /changed/, true],
+  ]) {
+    fs.writeFileSync(tokenPath, old, { mode: 0o600 });
+    let exchanged = 0;
+    const fetchImpl = async (url, options) => {
+      if (url.endsWith('oauth-protected-resource/mcp')) return json(resource);
+      if (url.includes('oauth-authorization-server')) return json({ ...metadata, authorization_response_iss_parameter_supported: advertised });
+      if (url.endsWith('/register')) return json({ client_id: 'candidate' });
+      if (url.endsWith('/token')) {
+        exchanged++;
+        assert.equal(new URLSearchParams(options.body).get('resource'), 'https://contra.com/mcp');
+        return json({ access_token: 'candidate' });
+      }
+      assert.equal(options.headers.Authorization, 'Bearer candidate');
+      const { id, method } = JSON.parse(options.body);
+      if (method === 'notifications/initialized') return new Response(null, { status: 202 });
+      if (concurrent) fs.writeFileSync(tokenPath, changed);
+      const result = method === 'initialize' ? { protocolVersion: '2025-11-25', capabilities: { tools: {} } }
+        : { structuredContent: { visitor: { userAccount: { profile: { displayUsername: user } } } } };
+      return json({ jsonrpc: '2.0', id, result });
+    };
+    const authorize = async (url) => {
+      const params = new URL(url).searchParams;
+      assert.equal(params.get('resource'), 'https://contra.com/mcp');
+      const callback = new URL(params.get('redirect_uri'));
+      assert.equal(callback.hostname, '127.0.0.1');
+      callback.searchParams.set('state', params.get('state'));
+      callback.searchParams.set('code', 'fixture');
+      for (const issuer of issuers) callback.searchParams.append('iss', issuer);
+      await fetch(callback, { redirect: 'error' });
+      return true;
+    };
+    await assert.rejects(runAuth({ port: 0, tokenPath, fetchImpl, authorize, log() {} }), expected);
+    assert.equal(exchanged, expected.source === 'issuer' ? 0 : 1);
+    assert.equal(fs.readFileSync(tokenPath, 'utf8'), concurrent ? changed : old);
+  }
 });

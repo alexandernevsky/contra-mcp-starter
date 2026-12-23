@@ -201,3 +201,138 @@ test('network errors are not replayed', async (t) => {
   await assert.rejects(client.callTool('whoami'), /network request failed/);
   assert.equal(calls, 1);
 });
+
+test('a write receives at most one tools/call even after login renewal or loss of a session', async (t) => {
+  for (const status of [401, 404, 429, 503]) {
+    let sent = 0, renewals = 0;
+    const { client } = fixture(t, async (url, { body }) => {
+      if (url.endsWith('/token')) { renewals++; return json({ access_token: 'renewed' }); }
+      const { id, method } = JSON.parse(body);
+      if (method === 'initialize') return rpc(id, initialized, { headers: { 'Mcp-Session-Id': 's' } });
+      if (method === 'notifications/initialized') return new Response(null, { status: 202 });
+      sent++;
+      return new Response(null, { status });
+    });
+    await assert.rejects(client.callToolRaw('example_confirm', {}, { allowMutation: true }), new RegExp(String(status)));
+    assert.equal(sent, 1);
+    assert.equal(renewals, status === 401 ? 1 : 0);
+  }
+});
+
+test('a session 404 restarts catalog pagination exactly once, without the stale header or cursor', async (t) => {
+  const cursors = [];
+  let inits = 0;
+  const { client } = fixture(t, async (_url, { body, headers }) => {
+    const { method, id, params } = JSON.parse(body);
+    if (method === 'initialize') {
+      assert.equal(headers['Mcp-Session-Id'], undefined);
+      return rpc(id, initialized, { headers: { 'Mcp-Session-Id': 's' + (++inits) } });
+    }
+    assert.equal(headers['Mcp-Session-Id'], 's' + inits);
+    if (method === 'notifications/initialized') return new Response(null, { status: 202 });
+    cursors.push(params.cursor);
+    if (params.cursor) return new Response(null, { status: 404 });
+    return rpc(id, inits === 1 ? { tools: [{ name: 'old' }], nextCursor: 'a' } : { tools: [{ name: 'new' }] });
+  });
+  assert.deepEqual(await client.listTools(), [{ name: 'new' }]);
+  assert.deepEqual(cursors, [undefined, 'a', undefined]);
+  assert.equal(inits, 2);
+});
+
+test('late init after timeout cannot overwrite an established session', async () => {
+  let finish, count = 0;
+  const client = new ContraClient({ accessToken: 'fixture', timeoutMs: 20, fetchImpl: async (_, { body }) => {
+    const { id, method } = JSON.parse(body);
+    if (method === 'notifications/initialized') return new Response(null, { status: 202 });
+    const key = ++count === 1 ? 'late' : 'fresh';
+    if (key === 'late') await new Promise((resolve) => { finish = resolve; });
+    return rpc(id, initialized, { headers: { 'Mcp-Session-Id': key } });
+  } });
+  await assert.rejects(client.initialize(), /timed out/);
+  client.timeoutMs = 1000;
+  await client.initialize();
+  finish();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(client.session.id, 'fresh');
+});
+
+test('in-memory credentials never fall back to disk, and switching logins stops an active client', async (t) => {
+  for (const accessToken of ['', null, undefined, ' ']) assert.throws(() => new ContraClient({ accessToken }), /access token/);
+  const { client, tokenPath } = fixture(t, server(() => assert.fail('no tool call expected')));
+  await client.initialize();
+  writeToken(tokenPath, { access_token: 'different', client_id: 'replacement' });
+  await assert.rejects(client.callTool('whoami'), /login changed/);
+  const symlink = path.join(path.dirname(tokenPath), 'link.json');
+  fs.symlinkSync(tokenPath, symlink);
+  assert.throws(() => readToken(symlink), /regular file/);
+});
+
+test('refresh refuses concurrent login replacement on success and failure', async (t) => {
+  for (const status of [400, 200]) {
+    const { tokenPath } = fixture(t);
+    const replacement = { access_token: 'other-login', client_id: 'other-registration' };
+    const fetchImpl = async () => {
+      writeToken(tokenPath, replacement);
+      return json({ access_token: 'stale' }, { status });
+    };
+    await assert.rejects(refreshAccessToken({ tokenPath, fetchImpl }), /changed|400/);
+    assert.deepEqual(readToken(tokenPath), replacement);
+  }
+});
+
+test('an expiring login refreshes on the pinned endpoint with resource before a single mutation', async (t) => {
+  const events = [];
+  const { tokenPath, client } = fixture(t, async (url, options) => {
+    if (url.endsWith('/token')) {
+      events.push('refresh');
+      assert.equal(url, 'https://contra.com/api/mcp/oauth/token');
+      assert.equal(new URLSearchParams(options.body).get('resource'), 'https://contra.com/mcp');
+      return json({ access_token: 'new' });
+    }
+    const { id, method } = JSON.parse(options.body);
+    events.push(method);
+    if (method === 'initialize') return rpc(id, initialized);
+    if (method === 'notifications/initialized') return new Response(null, { status: 202 });
+    assert.equal(options.headers.Authorization, 'Bearer new');
+    return rpc(id, { structuredContent: { ok: true } });
+  });
+  writeToken(tokenPath, { ...readToken(tokenPath), expires_at: new Date().toISOString(),
+    resource: 'https://contra.com/mcp', token_endpoint: 'https://contra.com/untrusted/token' });
+  await client.callTool('thing_prepare', {}, { allowMutation: true });
+  assert.deepEqual(events, ['initialize', 'notifications/initialized', 'refresh', 'tools/call']);
+});
+
+test('explicitly disabled renewal applies to the entire catalog request', async (t) => {
+  let sends = 0;
+  const { client } = fixture(t, server(() => { sends++; return new Response(null, { status: 401 }); }));
+  await assert.rejects(client.listTools({ retryOn401: false }), /401/);
+  assert.equal(sends, 1);
+});
+
+test('mixed results preserve blocks and ambiguous read options do not authorize actions', async (t) => {
+  const content = [{ type: 'text', text: 'first' }, { type: 'image', data: 'stub' }];
+  const { client } = fixture(t, server(({ id }) => rpc(id, { content })));
+  assert.deepEqual(await client.callTool('whoami'), { content });
+  await assert.rejects(client.callTool('update_list_items', {}, { reviewedRead: true }), /allowlist/);
+  await assert.rejects(client.callTool('get_item', {}, { reviewedRead: true, allowMutation: true }), /Conflicting/);
+});
+
+test('stream failures omit backend text and a hung reader is cancelled on timeout', async () => {
+  for (const type of ['application/json', 'text/event-stream']) {
+    const res = new Response(new ReadableStream({ start(c) { c.error(new Error('private details')); } }), { headers: { 'Content-Type': type } });
+    await assert.rejects(readRpcResponse(res, 1), (e) => /stream failed/.test(e.message) && !/private/.test(e.message));
+  }
+  let cancelled = false;
+  const stream = new ReadableStream({ cancel() { cancelled = true; } });
+  await assert.rejects(fetchJson(async () => new Response(stream), 'https://example.invalid', {}, 20), /timed out/);
+  assert.equal(cancelled, true);
+});
+
+test('client serialization hides supplied and legacy credentials', (t) => {
+  const { client, tokenPath } = fixture(t);
+  writeToken(tokenPath, { access_token: 'fixture-private' });
+  for (const item of [client, new ContraClient({ accessToken: 'fixture-private' })]) {
+    assert.equal(item.currentToken(), 'fixture-private');
+    assert.doesNotMatch(JSON.stringify(item), /fixture-private/);
+  }
+});
