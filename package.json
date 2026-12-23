@@ -1,10 +1,11 @@
 {
   "name": "contra-mcp-starter",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Zero-dependency starter kit and toolkit for automating your Contra profile, services, and portfolio case studies using Model Context Protocol (MCP) and AI coding agents.",
   "type": "module",
   "main": "scripts/contra-client.mjs",
   "scripts": {
+    "contra": "node scripts/cli.mjs",
     "auth": "node scripts/auth.mjs",
     "whoami": "node scripts/examples/whoami.mjs",
     "services": "node scripts/examples/inspect-services.mjs",
@@ -30,5 +31,49 @@
   "license": "MIT",
   "engines": {
     "node": ">=18.20.0"
-  }
+  },
+  "exports": {
+    ".": "./scripts/contra-client.mjs",
+    "./auth": "./scripts/auth.mjs",
+    "./scripts/*": "./scripts/*",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "contra": "scripts/cli.mjs"
+  },
+  "files": [
+    ".agents/claude.mcp.example.json",
+    ".agents/codex.config.example.toml",
+    ".agents/cursor.mcp.example.json",
+    ".agents/mcp_config.example.json",
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "PROMPTS.md",
+    "PROMPTS.ru.md",
+    "README.ru.md",
+    "docs/VERIFICATION.md",
+    "scripts/auth.mjs",
+    "scripts/cli.mjs",
+    "scripts/contra-client.mjs",
+    "scripts/drafts.mjs",
+    "scripts/examples/health.mjs",
+    "scripts/examples/inspect-projects.mjs",
+    "scripts/examples/inspect-services.mjs",
+    "scripts/examples/list-tools.mjs",
+    "scripts/examples/prepare-service-update.mjs",
+    "scripts/examples/whoami.mjs",
+    "scripts/http.mjs",
+    "scripts/oauth.mjs",
+    "scripts/policy.mjs",
+    "scripts/result.mjs",
+    "scripts/runtime.mjs",
+    "scripts/token-store.mjs",
+    "templates/case-study.example.md",
+    "templates/profile.example.md",
+    "templates/services.example.md",
+    "tests/auth.test.mjs",
+    "tests/cli.test.mjs",
+    "tests/client.test.mjs",
+    "tests/integration.test.mjs"
+  ]
 }
