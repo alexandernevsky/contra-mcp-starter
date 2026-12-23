@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { createPkce, discoverOAuth, listenForCallback, runAuth } from '../scripts/auth.mjs';
 
 const metadata = {
+  issuer: 'https://contra.com/api',
   authorization_endpoint: 'https://contra.com/api/mcp/oauth/authorize',
   token_endpoint: 'https://contra.com/api/mcp/oauth/token',
   registration_endpoint: 'https://contra.com/api/mcp/oauth/register',
@@ -70,7 +71,7 @@ test('full OAuth flow uses matching redirect/state/PKCE and verifies whoami with
   let registration, authUrl, tokenCalls = 0;
   const messages = [];
   const fetchImpl = async (url, options) => {
-    if (url.endsWith('oauth-authorization-server')) return json(metadata);
+    if (url.includes('oauth-authorization-server')) return json(metadata);
     if (url.endsWith('/register')) { registration = JSON.parse(options.body); return json({ client_id: 'fixture-client' }); }
     if (url.endsWith('/token')) {
       tokenCalls++;

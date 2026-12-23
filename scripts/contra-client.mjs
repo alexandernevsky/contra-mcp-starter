@@ -1,12 +1,17 @@
-import { readToken, resolveTokenPath, writeToken } from './token-store.mjs';
+import path from 'node:path';
+import { assertWritable, readToken, resolveTokenPath, writeToken } from './token-store.mjs';
 import { fetchJson, readRpcResponse, withTimeout } from './http.mjs';
+import { isTrustedEndpoint, MCP_URL, TOKEN_URL, tokenFields } from './oauth.mjs';
+import { READ_TOOLS, toolStep } from './policy.mjs';
+import { primaryValue } from './result.mjs';
 
-export const MCP_URL = 'https://contra.com/mcp';
-export const TOKEN_URL = 'https://contra.com/api/mcp/oauth/token';
+export { MCP_URL, TOKEN_URL };
 export const CLIENT_VERSION = '1.2.0';
 const SUPPORTED_VERSIONS = ['2025-03-26', '2025-06-18', '2025-11-25'];
-const READ_TOOLS = new Set(['whoami', 'list_services', 'list_portfolio_projects']);
+const EXPIRY_MARGIN_MS = 60000;
 const refreshes = new Map();
+
+class SessionExpiredError extends Error {}
 
 export function getTokenPath() { return resolveTokenPath(); }
 export function getTokenData() { return readToken(getTokenPath()); }
@@ -15,131 +20,178 @@ export function getAccessToken() { return getTokenData().access_token; }
 // Coalesce refreshes for clients sharing a token file in this process.
 // Run only one process per token file (refresh tokens may rotate).
 export async function refreshAccessToken({ tokenPath = getTokenPath(), fetchImpl = fetch, timeoutMs = 30000 } = {}) {
-  if (refreshes.has(tokenPath)) return refreshes.get(tokenPath);
-  const pending = (async () => {
-    const previous = readToken(tokenPath);
-    if (!previous.refresh_token || !previous.client_id) {
-      throw new Error('Missing refresh token or client ID. Run npm run auth to reconnect.');
-    }
-    const data = await fetchJson(fetchImpl, TOKEN_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ grant_type: 'refresh_token', client_id: previous.client_id, refresh_token: previous.refresh_token }).toString(),
+  const file = path.resolve(tokenPath);
+  if (refreshes.has(file)) return refreshes.get(file);
+  const pending = refresh(file, fetchImpl, timeoutMs);
+  refreshes.set(file, pending);
+  try { return await pending; } finally { refreshes.delete(file); }
+}
+
+async function refresh(file, fetchImpl, timeoutMs) {
+  const previous = readToken(file);
+  if (!previous.refresh_token || !previous.client_id) throw new Error('Missing refresh token or client ID. Run the auth command to reconnect.');
+  assertWritable(file);
+  const body = { grant_type: 'refresh_token', client_id: previous.client_id, refresh_token: previous.refresh_token };
+  // Logins saved before 1.2.0 were not bound to a resource, so do not add one to them.
+  if (previous.resource === MCP_URL) body.resource = MCP_URL;
+  let data;
+  try {
+    data = await fetchJson(fetchImpl, isTrustedEndpoint(previous.token_endpoint) ? previous.token_endpoint : TOKEN_URL, {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body).toString(),
     }, timeoutMs, 'Token refresh');
-    if (typeof data.access_token !== 'string' || !data.access_token) throw new Error('Token refresh returned no access token.');
-    if (data.token_type && data.token_type.toLowerCase() !== 'bearer') throw new Error('Unsupported OAuth token type.');
-    const next = { ...previous, access_token: data.access_token, updated_at: new Date().toISOString() };
-    if (typeof data.refresh_token === 'string' && data.refresh_token) next.refresh_token = data.refresh_token;
-    delete next.expires_at;
-    delete next.expires_in;
-    if (Number.isFinite(data.expires_in) && data.expires_in > 0) {
-      next.expires_in = data.expires_in;
-      next.expires_at = new Date(Date.now() + data.expires_in * 1000).toISOString();
-    }
-    writeToken(tokenPath, next);
-    return next.access_token;
-  })();
-  refreshes.set(tokenPath, pending);
-  try { return await pending; } finally { refreshes.delete(tokenPath); }
+  } catch (error) {
+    // Another process may have rotated the token first; its saved result is usable.
+    const current = readToken(file).access_token;
+    if (current !== previous.access_token) return current;
+    throw error;
+  }
+  const { expires_at, expires_in, ...kept } = previous;
+  const next = { ...kept, ...tokenFields(data, 'Token refresh'), updated_at: new Date().toISOString() };
+  writeToken(file, next);
+  return next.access_token;
 }
 
 export class ContraClient {
-  constructor({ tokenPath, fetchImpl = fetch, timeoutMs = 30000 } = {}) {
+  // accessToken keeps a credential in memory only: it is never saved or refreshed.
+  constructor({ tokenPath, accessToken, fetchImpl = fetch, timeoutMs = 30000 } = {}) {
     this.tokenPath = tokenPath;
+    this.accessToken = accessToken;
     this.fetch = fetchImpl;
     this.timeoutMs = timeoutMs;
     this.nextId = 0;
-    this.sessionId = undefined;
-    this.protocolVersion = undefined;
+    this.session = undefined;
     this.initializing = undefined;
   }
 
-  async send(method, params, { notification = false, retryOn401 = true } = {}) {
-    const tokenPath = this.tokenPath ?? resolveTokenPath();
+  currentToken() {
+    if (this.accessToken) return this.accessToken;
+    // Fix the file on first use, so one session never mixes two accounts.
+    this.tokenPath ??= resolveTokenPath();
+    return readToken(this.tokenPath).access_token;
+  }
+
+  // Returns a token that differs from the rejected one.
+  async renewToken(rejected) {
+    if (this.accessToken) throw new Error('Contra MCP HTTP 401. The supplied access token was rejected.');
+    const current = this.currentToken();
+    return current !== rejected ? current : refreshAccessToken({ tokenPath: this.tokenPath, fetchImpl: this.fetch, timeoutMs: this.timeoutMs });
+  }
+
+  // `replay: false` marks a request that must be sent at most once.
+  async send(method, params, { notification = false, retryOn401 = true, replay = true } = {}) {
     const id = notification ? undefined : ++this.nextId;
     const message = { jsonrpc: '2.0', method, ...(params === undefined ? {} : { params }), ...(notification ? {} : { id }) };
-    let token = readToken(tokenPath).access_token;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const result = await withTimeout(this.timeoutMs, async (signal) => {
-        let response;
-        try {
-          response = await this.fetch(MCP_URL, {
-            method: 'POST', redirect: 'error', signal,
-            headers: {
-              'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${token}`,
-              ...(this.sessionId ? { 'Mcp-Session-Id': this.sessionId } : {}),
-              ...(this.protocolVersion ? { 'MCP-Protocol-Version': this.protocolVersion } : {}),
-            }, body: JSON.stringify(message),
-          });
-        } catch { throw new Error('Contra MCP network request failed. No tool call was automatically replayed.'); }
-        if (response.status === 401) { await response.body?.cancel(); return { unauthorized: true }; }
-        if (!response.ok) {
-          await response.body?.cancel();
-          throw new Error(`Contra MCP HTTP ${response.status}. Inspect the account state before retrying a mutation.`);
-        }
-        const session = response.headers.get('mcp-session-id');
-        if (method === 'initialize' && session) this.sessionId = session;
-        if (notification) {
-          await response.body?.cancel();
-          if (response.status !== 202 && response.status !== 204) throw new Error('MCP notification was not acknowledged.');
-          return {};
-        }
-        return { payload: await readRpcResponse(response, id) };
-      });
-      if (result.unauthorized) {
-        if (attempt || !retryOn401) throw new Error('Contra MCP HTTP 401. Reconnect with npm run auth.');
-        const current = readToken(tokenPath).access_token;
-        token = current !== token ? current : await refreshAccessToken({ tokenPath, fetchImpl: this.fetch, timeoutMs: this.timeoutMs });
-        continue;
-      }
-      return result.payload?.result;
+    const token = this.currentToken();
+    let result = await this.post(message, token);
+    if (result.unauthorized && retryOn401) {
+      const renewed = await this.renewToken(token);
+      if (!replay) throw new Error('Contra MCP HTTP 401. The login was renewed, but this call was not repeated. Check the account state, then run it again if needed.');
+      result = await this.post(message, renewed);
     }
+    if (result.unauthorized) throw new Error('Contra MCP HTTP 401. Run the auth command to reconnect.');
+    return result.payload?.result;
+  }
+
+  // Exactly one HTTP request.
+  async post(message, token) {
+    const session = this.session;
+    return withTimeout(this.timeoutMs, async (signal) => {
+      let response;
+      try {
+        response = await this.fetch(MCP_URL, {
+          method: 'POST', redirect: 'error', signal,
+          headers: {
+            'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${token}`,
+            ...(session?.id ? { 'Mcp-Session-Id': session.id } : {}),
+            ...(session ? { 'MCP-Protocol-Version': session.protocolVersion } : {}),
+          }, body: JSON.stringify(message),
+        });
+      } catch { throw new Error('Contra MCP network request failed. No tool call was automatically replayed.'); }
+      if (response.status === 401) { await response.body?.cancel(); return { unauthorized: true }; }
+      if (!response.ok) {
+        await response.body?.cancel();
+        if (response.status === 404 && session?.id) {
+          // A late 404 for an old session must not drop a newer one.
+          if (this.session === session) { this.session = undefined; this.initializing = undefined; }
+          throw new SessionExpiredError('Contra MCP HTTP 404: the session ended. The call was not repeated; inspect the account state before retrying a mutation.');
+        }
+        throw new Error(`Contra MCP HTTP ${response.status}. Inspect the account state before retrying a mutation.`);
+      }
+      if (message.id === undefined) {
+        await response.body?.cancel();
+        if (response.status !== 202 && response.status !== 204) throw new Error('MCP notification was not acknowledged.');
+        return {};
+      }
+      const payload = await readRpcResponse(response, message.id);
+      if (message.method === 'initialize') {
+        this.session = { id: response.headers.get('mcp-session-id') ?? undefined, protocolVersion: payload.result?.protocolVersion };
+      }
+      return { payload };
+    });
   }
 
   async initialize({ retryOn401 = true } = {}) {
     if (!this.initializing) {
-      this.initializing = (async () => {
+      const attempt = (async () => {
+        this.session = undefined;
         const result = await this.send('initialize', {
           protocolVersion: SUPPORTED_VERSIONS[0], capabilities: {},
           clientInfo: { name: 'contra-mcp-starter', version: CLIENT_VERSION },
         }, { retryOn401 });
         if (!SUPPORTED_VERSIONS.includes(result?.protocolVersion)) throw new Error('Unsupported MCP protocol version returned by Contra.');
         if (!result.capabilities?.tools) throw new Error('Contra did not advertise MCP tools.');
-        this.protocolVersion = result.protocolVersion;
         await this.send('notifications/initialized', undefined, { notification: true, retryOn401 });
         return result;
       })();
-      this.initializing.catch(() => { this.initializing = undefined; this.sessionId = undefined; this.protocolVersion = undefined; });
+      this.initializing = attempt;
+      attempt.catch(() => { if (this.initializing === attempt) { this.initializing = undefined; this.session = undefined; } });
     }
     return this.initializing;
   }
 
-  async listTools() {
-    await this.initialize();
-    const tools = [];
-    const seen = new Set();
-    let cursor;
-    do {
-      const page = await this.send('tools/list', cursor ? { cursor } : {});
-      if (!Array.isArray(page?.tools)) throw new Error('Invalid tools/list response.');
-      tools.push(...page.tools);
-      cursor = page.nextCursor;
-      if (cursor !== undefined && cursor !== null && typeof cursor !== 'string') throw new Error('Invalid tools/list cursor.');
-      if (cursor && seen.has(cursor)) throw new Error('Repeated tools/list cursor.');
-      if (cursor) seen.add(cursor);
-      if (seen.size > 100) throw new Error('Too many tools/list pages.');
-    } while (cursor);
-    return tools;
+  // Repeats a read once in a new session when the server ended the old one.
+  async reading(operation) {
+    try { return await operation(); }
+    catch (error) {
+      if (!(error instanceof SessionExpiredError)) throw error;
+      return operation();
+    }
   }
 
-  async callTool(name, args = {}, { allowMutation = false, retryOn401 = true } = {}) {
+  async listTools({ retryOn401 = true } = {}) {
+    return this.reading(async () => {
+      await this.initialize({ retryOn401 });
+      const tools = [];
+      const seen = new Set();
+      let cursor;
+      do {
+        const page = await this.send('tools/list', cursor ? { cursor } : {}, { retryOn401 });
+        if (!Array.isArray(page?.tools)) throw new Error('Invalid tools/list response.');
+        tools.push(...page.tools);
+        cursor = page.nextCursor;
+        if (cursor !== undefined && cursor !== null && typeof cursor !== 'string') throw new Error('Invalid tools/list cursor.');
+        if (cursor && seen.has(cursor)) throw new Error('Repeated tools/list cursor.');
+        if (cursor) seen.add(cursor);
+        if (seen.size > 100) throw new Error('Too many tools/list pages.');
+      } while (cursor);
+      return tools;
+    });
+  }
+
+  // The complete MCP result: every content block, in order. Use it for previews.
+  async callToolRaw(name, args = {}, { allowMutation = false, reviewedRead = false, retryOn401 = true } = {}) {
     // An explicit allowlist is intentional: names and annotations alone cannot
     // prove a new tool is read-only. Review the live schema before opting in.
-    if (!READ_TOOLS.has(name) && allowMutation !== true) {
+    const read = READ_TOOLS.has(name) || (reviewedRead === true && toolStep(name) === 'other');
+    if (!read && allowMutation !== true) {
       throw new Error('Tool is outside the read-only allowlist. Review its schema and obtain approval before setting allowMutation: true.');
     }
-    await this.initialize({ retryOn401 });
-    const result = await this.send('tools/call', { name, arguments: args }, { retryOn401 });
+    const call = async () => {
+      await this.initialize({ retryOn401 });
+      if (!read && retryOn401) await this.renewIfExpiring();
+      return this.send('tools/call', { name, arguments: args }, { retryOn401, replay: read });
+    };
+    const result = await (read ? this.reading(call) : call());
     if (!result || result.isError) {
       const error = new Error(`Contra tool ${name} failed. Response content omitted to protect account data.`);
       // Non-enumerable, so loggers do not serialize it; read it explicitly to see validation errors.
@@ -147,10 +199,18 @@ export class ContraClient {
       if (toolContent) Object.defineProperty(error, 'toolContent', { value: toolContent, enumerable: false });
       throw error;
     }
-    if (result.structuredContent !== undefined) return result.structuredContent;
-    const text = result.content?.find((item) => item.type === 'text')?.text;
-    if (text !== undefined) { try { return JSON.parse(text); } catch { return text; } }
     return result;
+  }
+
+  // Convenient form: structured content or the single text block, parsed when it is JSON.
+  // With several text blocks it returns the complete result instead of the first block.
+  async callTool(name, args = {}, options = {}) { return primaryValue(await this.callToolRaw(name, args, options)); }
+
+  // A mutation is sent once, so renew a nearly expired login before it rather than after a 401.
+  async renewIfExpiring() {
+    if (this.accessToken || !this.tokenPath) return;
+    const { access_token, refresh_token, expires_at } = readToken(this.tokenPath);
+    if (refresh_token && Date.parse(expires_at) < Date.now() + EXPIRY_MARGIN_MS) await this.renewToken(access_token);
   }
 }
 

@@ -7,12 +7,31 @@ import { fileURLToPath } from 'node:url';
 export const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const LOCAL_TOKEN_PATH = path.join(ROOT_DIR, 'contra_token.json');
 
+const legacyPath = () => path.join(os.homedir(), '.gemini/config/contra_token.json');
+
+// An installed copy must not keep credentials in node_modules: a reinstall deletes them.
+export function userTokenPath(env = process.env) {
+  const base = process.platform === 'win32'
+    ? env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
+    : env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+  return path.join(base, 'contra-mcp-starter', 'contra_token.json');
+}
+
+export function isInstalled(root = ROOT_DIR) { return root.split(path.sep).includes('node_modules'); }
+
+// Where a new login is saved.
+export function defaultTokenPath() {
+  if (process.env.CONTRA_TOKEN_PATH) return path.resolve(process.env.CONTRA_TOKEN_PATH);
+  return isInstalled() ? userTokenPath() : LOCAL_TOKEN_PATH;
+}
+
+// Where an existing login is read from.
 export function resolveTokenPath() {
   if (process.env.CONTRA_TOKEN_PATH) return path.resolve(process.env.CONTRA_TOKEN_PATH);
-  if (fs.existsSync(LOCAL_TOKEN_PATH)) return LOCAL_TOKEN_PATH;
-  const legacy = path.join(os.homedir(), '.gemini/config/contra_token.json');
-  if (fs.existsSync(legacy)) return legacy;
-  throw new Error('Contra token not found. Run npm run auth for the SDK, or connect your AI client directly with OAuth.');
+  const candidates = isInstalled() ? [userTokenPath(), LOCAL_TOKEN_PATH, legacyPath()] : [LOCAL_TOKEN_PATH, legacyPath()];
+  const found = candidates.find((candidate) => fs.existsSync(candidate));
+  if (found) return found;
+  throw new Error('Contra token not found. Run the auth command for the SDK, or connect your AI client directly with OAuth.');
 }
 
 export function readToken(tokenPath) {
@@ -23,14 +42,28 @@ export function readToken(tokenPath) {
   return data;
 }
 
-export function writeToken(tokenPath, data) {
+// Call before any request that rotates credentials: a rotated token that cannot be saved is lost.
+export function assertWritable(tokenPath) {
   const target = path.resolve(tokenPath);
-  if (fs.existsSync(target) && !fs.lstatSync(target).isFile()) throw new Error('Token destination must be a regular file.');
+  const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) throw new Error('Token destination must be a regular file.');
+  // Only the folder is created here, with owner-only access when it is new.
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    fs.accessSync(path.dirname(target), fs.constants.W_OK);
+  } catch { throw new Error('Token folder is not writable.'); }
+}
+
+export function writePrivateJson(file, data) {
+  assertWritable(file);
+  const target = path.resolve(file);
   const temporary = path.join(path.dirname(target), `.${path.basename(target)}.${crypto.randomUUID()}.tmp`);
   try {
     fs.writeFileSync(temporary, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     fs.renameSync(temporary, target);
   } finally {
-    if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+    fs.rmSync(temporary, { force: true });
   }
 }
+
+export const writeToken = writePrivateJson;

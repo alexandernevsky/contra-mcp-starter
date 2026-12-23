@@ -3,8 +3,12 @@ const MAX_BYTES = 16 * 1024 * 1024;
 export async function withTimeout(timeoutMs, operation) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('Timeout must be positive.');
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try { return await operation(controller.signal); }
+  let timer;
+  // Race as well as abort: a custom fetch or stream may ignore the signal.
+  const expired = new Promise((_, reject) => {
+    timer = setTimeout(() => { controller.abort(); reject(new Error('timeout')); }, timeoutMs);
+  });
+  try { return await Promise.race([operation(controller.signal), expired]); }
   catch (error) {
     if (controller.signal.aborted) throw new Error('Contra request timed out. Inspect account state before retrying a mutation.');
     throw error;
@@ -25,7 +29,7 @@ async function readText(response) {
       text += decoder.decode(value, { stream: true });
     }
     return text + decoder.decode();
-  } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+  } finally { reader.cancel().catch(() => {}); }
 }
 
 function parseJson(text) {
@@ -70,6 +74,7 @@ export async function readRpcResponse(response, id) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '', bytes = 0, data = [];
+  let scanned = 0; // Start of the unread part, so a long line is not searched again on each chunk.
   function line(value) {
     if (value === '') {
       const body = data.join('\n'); data = [];
@@ -85,12 +90,16 @@ export async function readRpcResponse(response, id) {
       if (bytes > MAX_BYTES) throw new Error('MCP stream exceeds size limit.');
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       // Preserve a trailing CR until the next chunk to handle split CRLF.
-      let match;
-      while ((match = /\r\n|\r(?!$)|\n/.exec(buffer))) {
-        const result = line(buffer.slice(0, match.index));
-        buffer = buffer.slice(match.index + match[0].length);
+      const newline = /\r\n|\r(?!$)|\n/g;
+      newline.lastIndex = scanned;
+      let match, start = 0;
+      while ((match = newline.exec(buffer))) {
+        const result = line(buffer.slice(start, match.index));
+        start = newline.lastIndex;
         if (result) return result;
       }
+      buffer = buffer.slice(start);
+      scanned = buffer.endsWith('\r') ? buffer.length - 1 : buffer.length;
       if (done) {
         if (buffer) {
           const result = line(buffer.replace(/\r$/, ''));
@@ -101,5 +110,5 @@ export async function readRpcResponse(response, id) {
         throw new Error('MCP stream ended without the requested response.');
       }
     }
-  } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+  } finally { reader.cancel().catch(() => {}); }
 }

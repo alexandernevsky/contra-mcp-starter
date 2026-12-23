@@ -1,20 +1,32 @@
 #!/usr/bin/env node
-// Generic command line for every tool in the live Contra catalog.
+// Command line for the live Contra catalog.
 // read / prepare / confirm are separate commands so one call can never do two steps.
 import fs from 'node:fs';
-import { pathToFileURL } from 'node:url';
 import { ContraClient } from './contra-client.mjs';
+import { openDrafts } from './drafts.mjs';
+import { toolKind } from './policy.mjs';
+import { completeValue, primaryValue, safeText } from './result.mjs';
+import { isMain } from './runtime.mjs';
+import { resolveTokenPath } from './token-store.mjs';
 
 const USAGE = `Usage:
   contra tools [FILTER]              list live tool names and descriptions
   contra schema TOOL                 print one tool's live description and input schema
-  contra read TOOL [ARGS]            call a tool that Contra marks as read-only
-  contra prepare TOOL_prepare [ARGS] create a server-side draft and print its preview
+  contra read TOOL [ARGS] [--full]   call a read-only tool; --full prints every returned block
+  contra prepare TOOL_prepare ARGS   create a server-side draft and print its complete preview
   contra confirm TOOL_confirm ARGS --approved
                                      execute a draft the account owner has approved
-  contra auth                        connect the SDK to a Contra account
+  contra auth [--expect=USERNAME]    connect the SDK to a Contra account
 
-ARGS is inline JSON or @path/to/file.json.`;
+ARGS is inline JSON or @path/to/file.json.
+confirm accepts only a draft that this command line prepared and displayed, once.
+Add --show-error to print Contra's own error text, which may contain account data.`;
+
+const FLAGS = {
+  tools: ['--show-error'], schema: ['--show-error'], read: ['--full', '--show-error'], prepare: ['--show-error'], confirm: ['--approved', '--show-error'], auth: ['--expect'],
+};
+const POSITIONALS = { tools: [0, 1], schema: [1, 1], read: [1, 2], prepare: [2, 2], confirm: [2, 2], auth: [0, 0] };
+const MAX_ERROR_TEXT = 4000;
 
 export class UsageError extends Error {}
 
@@ -31,52 +43,110 @@ export function parseArgs(value) {
   return parsed;
 }
 
+export function parseCommand(argv) {
+  const [command, ...rest] = argv;
+  if (!Object.hasOwn(FLAGS, command)) throw new UsageError(USAGE);
+  const flags = {}, positionals = [];
+  for (const item of rest) {
+    if (!item.startsWith('--')) { positionals.push(item); continue; }
+    const [flag, ...value] = item.split('=');
+    if (!FLAGS[command].includes(flag)) throw new UsageError(`${flag} does not apply to contra ${command}.`);
+    if ((flag === '--expect') !== Boolean(value.join('='))) throw new UsageError(USAGE);
+    flags[flag.slice(2)] = value.length ? value.join('=') : true;
+  }
+  const [least, most] = POSITIONALS[command];
+  if (positionals.length < least || positionals.length > most) throw new UsageError(USAGE);
+  return { command, flags, name: positionals[0], rawArgs: positionals[1] };
+}
+
 function firstLine(text = '') { return text.split('\n').find((line) => line.trim())?.trim() ?? ''; }
 
-// Decides from the live catalog entry, never from a hardcoded tool list.
-export function assertAllowed(command, tool, approved) {
-  const step = /_(prepare|confirm)$/.exec(tool.name)?.[1] ?? 'other';
-  if (command === 'read' && (step !== 'other' || tool.annotations?.readOnlyHint !== true)) {
-    throw new UsageError(`${tool.name} is not marked read-only by Contra.`);
-  }
-  if (command === 'prepare' && step !== 'prepare') throw new UsageError(`${tool.name} is not a prepare tool.`);
-  if (command === 'confirm') {
-    if (step !== 'confirm') throw new UsageError(`${tool.name} is not a confirm tool.`);
-    if (!approved) throw new UsageError('Add --approved only after the account owner approved this exact preview.');
+function assertKind(command, tool) {
+  if (toolKind(tool) !== command) {
+    throw new UsageError(command === 'read' ? `${tool.name} is not a recognized read-only tool.` : `${tool.name} is not a ${command} tool.`);
   }
 }
 
-export async function run(argv, { client = new ContraClient(), log = console.log } = {}) {
-  const approved = argv.includes('--approved');
-  const [command, name, rawArgs, ...extra] = argv.filter((item) => item !== '--approved');
-  const print = (value) => log(typeof value === 'string' ? value : JSON.stringify(value, null, 2));
+// Catches omissions before anything is sent. Contra still validates the rest.
+function assertRequired(tool, args) {
+  const missing = (tool.inputSchema?.required ?? []).filter((key) => !Object.hasOwn(args, key));
+  if (missing.length) throw new UsageError(`Missing required fields: ${missing.join(', ')}. Run: contra schema ${tool.name}`);
+}
+
+export async function run(argv, { client = new ContraClient(), drafts, log = console.log, warn = console.error } = {}) {
+  const { command, flags, name, rawArgs } = parseCommand(argv);
+  const print = (value) => log(safeText(typeof value === 'string' ? value : JSON.stringify(value, null, 2)));
   if (command === 'tools') {
     const filter = name?.toLowerCase();
     const tools = (await client.listTools()).filter((tool) => !filter || `${tool.name} ${tool.description ?? ''}`.toLowerCase().includes(filter));
-    for (const tool of tools) print(`${tool.name}${tool.annotations?.readOnlyHint === true ? ' [read]' : ''}  ${firstLine(tool.description)}`);
+    for (const tool of tools) {
+      const kind = toolKind(tool);
+      print(`${tool.name}${kind === 'other' ? '' : ` [${kind}]`}  ${firstLine(tool.description)}`);
+    }
     print(`${tools.length} tool(s)`);
     return;
   }
-  if (!['schema', 'read', 'prepare', 'confirm'].includes(command) || !name || extra.length) throw new UsageError(USAGE);
-  const args = command === 'schema' ? undefined : parseArgs(rawArgs);
-  const tool = (await client.listTools()).find((item) => item.name === name);
-  if (!tool) throw new UsageError(`Contra does not offer a tool named ${name}. Run: contra tools`);
+
+  // Reject everything that can be judged locally before contacting Contra.
+  const args = parseArgs(rawArgs);
+  if (command === 'confirm') {
+    if (!flags.approved) throw new UsageError('Add --approved only after the account owner approved this exact preview.');
+    if (typeof args.draftId !== 'string' || !args.draftId) throw new UsageError('confirm needs the draftId from the approved preview.');
+  }
+  const matches = (await client.listTools()).filter((item) => item.name === name);
+  if (!matches.length) throw new UsageError(`Contra does not offer a tool named ${name}. Run: contra tools`);
+  if (matches.length > 1) throw new Error(`Contra listed ${name} more than once. Refusing to choose.`);
+  const [tool] = matches;
   if (command === 'schema') return print({ name: tool.name, description: tool.description, annotations: tool.annotations, inputSchema: tool.inputSchema });
-  assertAllowed(command, tool, approved);
-  print(await client.callTool(name, args, { allowMutation: true }));
+  assertKind(command, tool);
+  assertRequired(tool, args);
+
+  if (command === 'read') {
+    const result = await client.callToolRaw(name, args, { reviewedRead: true });
+    const full = completeValue(result);
+    const main = primaryValue(result);
+    // primaryValue returns the raw result when it cannot pick one value.
+    const useFull = flags.full || main === result;
+    print(useFull ? full.value : main);
+    if (useFull && !full.complete) warn('Some returned blocks cannot be shown in a terminal.');
+    if (!useFull && full.value?.content && full.value.content !== main?.content) warn('Contra returned more blocks. Add --full to print all of them.');
+    return;
+  }
+
+  const store = drafts ?? openDrafts(client.tokenPath ?? resolveTokenPath());
+  if (command === 'prepare') {
+    const { value, complete } = completeValue(await client.callToolRaw(name, args, { allowMutation: true }));
+    print(value);
+    if (!complete) return warn('This preview is incomplete: some blocks cannot be shown here. It cannot be confirmed from this command line.');
+    const expires = store.record(name, value);
+    warn(expires ? `Show the owner this complete preview. It can be confirmed once, until ${new Date(expires).toISOString()}.`
+      : 'No single current draft ID was found, so this preview cannot be confirmed from this command line.');
+    return;
+  }
+  if (!store.claim(name, args.draftId)) {
+    throw new UsageError('This draft was not prepared here, has expired or was already used. Prepare it again and get approval for the new preview.');
+  }
+  const { value } = completeValue(await client.callToolRaw(name, args, { allowMutation: true }));
+  print(value);
 }
 
 export async function main(argv) {
   try {
-    if (argv[0] === 'auth') return await (await import('./auth.mjs')).runAuth();
-    if (!argv.length || argv[0] === '--help') return console.log(USAGE);
+    if (!argv.length || argv.some((item) => ['--help', '-h'].includes(item)) || argv[0] === 'help') return console.log(USAGE);
+    if (argv[0] === 'auth') {
+      const { flags } = parseCommand(argv);
+      return await (await import('./auth.mjs')).runAuth({ expectedUsername: flags.expect });
+    }
     await run(argv);
   } catch (error) {
-    console.error(error.message);
-    // Local terminal only: validation text is needed to fix a rejected draft.
-    if (error.toolContent) console.error(error.toolContent);
+    console.error(safeText(error.message));
+    if (error.toolContent) {
+      // Contra's text can quote account data, and stderr often ends up in logs.
+      console.error(argv.includes('--show-error') ? safeText(error.toolContent.slice(0, MAX_ERROR_TEXT))
+        : 'Check the arguments against contra schema, or add --show-error to print Contra\'s error text.');
+    }
     process.exitCode = error instanceof UsageError ? 2 : 1;
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) await main(process.argv.slice(2));
+if (isMain(import.meta.url)) await main(process.argv.slice(2));
