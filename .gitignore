@@ -1,3 +1,9 @@
+# Local account exports, drafts and review material
+.private/
+/exports/
+*.drafts.json
+.*.drafts.json.*.tmp
+
 # Sensitive OAuth tokens and credentials
 contra_token.json
 *.token.json

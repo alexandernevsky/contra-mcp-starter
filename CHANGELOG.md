@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.0 — unreleased
+
+- Add the `contra` binary, package exports, live catalog discovery and separate read, prepare, confirm and auth commands.
+- Check the OAuth resource, issuer, PKCE and token endpoint. Verify identity before saving, reject concurrent login changes and use a user configuration directory for installed packages.
+- Avoid replaying writes after a 401 or session 404. Retry reads once per recovery path. Ignore late handshakes and suppress failed response bodies.
+- Preserve multi-block output with `callToolRaw` and CLI `--full`. Escape terminal controls. Tool error text requires `--show-error` or explicit SDK access to `error.toolContent`.
+- Require reviewed names and server annotations for CLI reads. Confirm only fully displayed drafts with an unexpired single-use receipt, the matching login and tool, and explicit `--approved`.
+- Require `--include-drafts` in the projects example and a nonempty changes object in the service example.
+- Restrict package files, add an optional Git history check and test package installation and push rejection offline.
+
 ## 1.1.0 — unreleased
 
 - Document native remote OAuth for Codex, Claude Code/Desktop and Cursor. Remove the incorrect stdio launcher and static-token default; stop modifying global editor configuration.

@@ -1,40 +1,31 @@
 #!/usr/bin/env node
-import { whoami, listPortfolioProjects } from "../contra-client.mjs";
+import { whoami, listPortfolioProjects } from '../contra-client.mjs';
+import { isMain } from '../runtime.mjs';
+import { safeText } from '../result.mjs';
 
-try {
-  const me = await whoami();
-  const username = me?.visitor?.userAccount?.profile?.displayUsername;
-
-  if (!username) {
-    throw new Error("Could not detect authenticated username from Contra token.");
+export async function inspectProjects(argv, { identify = whoami, list = listPortfolioProjects, log = console.log } = {}) {
+  if (argv.length > 1 || (argv.length && argv[0] !== '--include-drafts')) {
+    throw new Error('Usage: npm run projects -- [--include-drafts]');
   }
-
-  console.log(`\n💼 Fetching portfolio projects for @${username}...\n`);
-  const data = await listPortfolioProjects(username, { includeDrafts: true, limit: 25 });
-  const projects = data.projects || [];
-  const workPosts = data.workPosts || [];
-
-  console.log(`Found ${projects.length} Case Study Project(s) and ${workPosts.length} Work Post(s):\n`);
-
-  if (projects.length > 0) {
-    console.log("=== Case Studies (Full Projects) ===");
-    projects.forEach((p, idx) => {
-      console.log(`${idx + 1}. [${p.isDraft ? "DRAFT" : "LIVE"}] ${p.title}`);
-      console.log(`   Slug:      ${p.slug}`);
-      console.log(`   Published: ${p.publishedAt || "Not published"}`);
-      console.log(`   Tools:     ${p.tools?.map((t) => (typeof t === "string" ? t : t.name)).join(", ") || "None"}\n`);
-    });
+  const includeDrafts = argv.includes('--include-drafts');
+  const username = (await identify())?.visitor?.userAccount?.profile?.displayUsername;
+  if (!username) throw new Error('Could not detect authenticated username from Contra token.');
+  const print = (line) => log(safeText(line));
+  const limit = 25;
+  const data = await list(username, { includeDrafts, limit });
+  if (!Array.isArray(data?.projects)) throw new Error('Unexpected portfolio response.');
+  const visible = (item) => includeDrafts || !item.isDraft;
+  const projects = data.projects.filter(visible);
+  const workPosts = (data.workPosts ?? []).filter(visible);
+  print(`@${username} · ${includeDrafts ? 'including drafts' : 'published only'} · request limit ${limit}`);
+  print(`Returned ${projects.length} case studies and ${workPosts.length} work posts.`);
+  for (const p of projects) {
+    print(`[${p.isDraft ? 'DRAFT' : 'LIVE'}] ${p.title} · ${p.slug} · ${p.publishedAt || 'Not published'}`);
+    print(`Tools: ${p.tools?.map((tool) => typeof tool === 'string' ? tool : tool.name).join(', ') || 'None'}`);
   }
+  for (const w of workPosts) print(`Work post: ${w.title} · ${w.slug} · ${w.socialPost?.url || 'N/A'}`);
+}
 
-  if (workPosts.length > 0) {
-    console.log("=== Work Posts (Community Feed) ===");
-    workPosts.forEach((w, idx) => {
-      console.log(`${idx + 1}. ${w.title}`);
-      console.log(`   Slug: ${w.slug}`);
-      console.log(`   URL:  ${w.socialPost?.url || "N/A"}\n`);
-    });
-  }
-} catch (err) {
-  console.error("❌ Failed to inspect portfolio projects:", err.message);
-  process.exit(1);
+if (isMain(import.meta.url)) {
+  inspectProjects(process.argv.slice(2)).catch((error) => { console.error(safeText(error.message)); process.exitCode = 1; });
 }
