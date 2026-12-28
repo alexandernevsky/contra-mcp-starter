@@ -1,5 +1,13 @@
 # Verification
 
+## 2026-12-28 · 1.2.0 on `main`
+
+- `npm test`: 57 passed on Node 22 and Node 24, Linux. `npm run check:privacy` passed. `npm run verify:release`: 2 passed.
+- Case studies were created, updated and published through Contra's official connector in an AI client, with the owner's approval. The media notes in the README come from that work.
+- That work did not use this toolkit's own login or commands. A live `prepare` and `confirm` through this CLI, macOS and Windows with the final 1.2.0 code, and Node 18.20 remain unverified.
+
+---
+
 ## 2026-12-23 · 1.2.0 candidate based on `222a2f5`
 
 Local macOS results for the separate review branch. The original checkpoint passed 30 offline tests on Node 22.23.4.

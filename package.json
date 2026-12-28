@@ -1,7 +1,7 @@
 {
   "name": "contra-mcp-starter",
   "version": "1.2.0",
-  "description": "Zero-dependency starter kit and toolkit for automating your Contra profile, services, and portfolio case studies using Model Context Protocol (MCP) and AI coding agents.",
+  "description": "Zero-dependency Node.js client, CLI and templates for Contra's official MCP: read your profile, prepare changes, review them and confirm.",
   "type": "module",
   "main": "scripts/contra-client.mjs",
   "scripts": {
@@ -78,5 +78,10 @@
     "tests/client.test.mjs",
     "tests/integration.test.mjs",
     "tests/privacy.test.mjs"
-  ]
+  ],
+  "homepage": "https://github.com/alexandernevsky/contra-mcp-starter#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alexandernevsky/contra-mcp-starter.git"
+  }
 }
