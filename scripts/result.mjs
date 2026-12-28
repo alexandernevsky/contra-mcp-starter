@@ -6,8 +6,10 @@ const blocks = (result) => (Array.isArray(result?.content) ? result.content : []
 // Convenient SDK view. Falls back to the whole result instead of dropping text.
 export function primaryValue(result) {
   if (result.structuredContent !== undefined) return result.structuredContent;
-  const texts = blocks(result);
-  return texts.length === 1 && texts[0]?.type === 'text' ? parsed(texts[0].text) : result;
+  // Contra lists resource links before the JSON text. They only point at the same data;
+  // callToolRaw and --full still return them. Any other extra block keeps the whole result.
+  const main = blocks(result).filter((item) => item?.type !== 'resource_link');
+  return main.length === 1 && main[0]?.type === 'text' ? parsed(main[0].text) : result;
 }
 
 function describe(item) {

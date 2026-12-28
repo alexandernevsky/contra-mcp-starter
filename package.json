@@ -76,6 +76,7 @@
     "tests/auth.test.mjs",
     "tests/cli.test.mjs",
     "tests/client.test.mjs",
-    "tests/integration.test.mjs"
+    "tests/integration.test.mjs",
+    "tests/privacy.test.mjs"
   ]
 }

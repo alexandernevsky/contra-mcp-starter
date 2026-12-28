@@ -74,7 +74,7 @@ npm run projects
 
 `auth` changes authorization state: run it only when you intend to connect the SDK. It uses PKCE S256, a random checked state and a five-minute callback window. It listens on `127.0.0.1:4567`; set `PORT` to another port (or `0` for an available port) if needed. Success is reported only after token exchange and `whoami` verification. It never edits global Codex, Antigravity or other editor configuration.
 
-Use `npm run contra -- auth --expect=USERNAME` (without `@`) to select an account. The SDK checks the protected resource, authorization server and callback issuer, then verifies `whoami` in memory before replacing the saved login. An existing saved username is the default expectation. A successful new login invalidates old draft receipts.
+Use `npm run contra -- auth --expect=USERNAME` (without `@`) to select an account. The SDK checks the protected resource, authorization server and callback issuer, then verifies `whoami` in memory before replacing the saved login. An existing saved username is the default expectation. A damaged token file is replaced only when `--expect` names the account. A successful new login invalidates old draft receipts.
 
 `CONTRA_TOKEN_PATH` overrides all other paths. An explicit missing path fails on read. A checkout saves new logins in `contra_token.json` at the repository root. Installed packages use `$XDG_CONFIG_HOME/contra-mcp-starter/contra_token.json` (normally `~/.config/contra-mcp-starter/contra_token.json`), or `%APPDATA%/contra-mcp-starter/contra_token.json` on Windows. Installed copies can still read an old package-local file if the user file is missing. Both modes check `~/.gemini/config/contra_token.json` last. Before reinstalling, move any credentials from `node_modules` to a protected location and set `CONTRA_TOKEN_PATH` if needed.
 
@@ -106,7 +106,7 @@ npm run contra -- confirm SOMETHING_confirm @.private/confirm.json --approved
 
 `--full` prints all displayable blocks. `--show-error` reveals up to 4000 characters of tool error text, which can include account data. Keep local JSON inputs under `.private/`.
 
-`confirm` requires `--approved`, `draftId` and the live schema's required fields. Set `confirm` to `true` if supplied. The CLI accepts only a complete preview printed by its own `prepare` for the same login and paired tool. The adjacent `*.drafts.json` stores hashes and expiry times only. Receipts expire after at most 15 minutes or earlier at `expiresAt` and are consumed before the confirmation attempt. Obtain the owner's approval of the exact preview first. The CLI cannot verify human consent.
+`confirm` requires `--approved`, `draftId` and the live schema's required fields. Set `confirm` to `true` if supplied. The CLI accepts only a complete preview printed by its own `prepare` for the same login and paired tool. The adjacent `*.drafts.json` folder stores one file per receipt, with a hashed name and an expiry time only. Receipts expire after at most 15 minutes or earlier at `expiresAt` and are consumed before the confirmation attempt. Obtain the owner's approval of the exact preview first. The CLI cannot verify human consent.
 
 ## Prepare, review, then confirm
 

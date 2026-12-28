@@ -336,3 +336,19 @@ test('client serialization hides supplied and legacy credentials', (t) => {
     assert.doesNotMatch(JSON.stringify(item), /fixture-private/);
   }
 });
+
+test('resource links before one JSON text do not hide the data, other blocks keep the whole result', async (t) => {
+  const link = { type: 'resource_link', uri: 'https://contra.com/p/x', name: 'x' };
+  const data = { type: 'text', text: '{"ok":true}' };
+  let content;
+  const { client } = fixture(t, server((body) => rpc(body.id, { content })));
+  content = [link, link, data];
+  assert.deepEqual(await client.callTool('whoami'), { ok: true });
+  assert.equal((await client.callToolRaw('whoami')).content.length, 3);
+  for (const extra of [{ type: 'image', data: 'AA==', mimeType: 'image/png' }, { type: 'text', text: 'warning' }]) {
+    content = [link, data, extra];
+    assert.deepEqual(await client.callTool('whoami'), { content });
+  }
+  content = [link];
+  assert.deepEqual(await client.callTool('whoami'), { content });
+});

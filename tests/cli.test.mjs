@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { run, parseArgs, UsageError } from '../scripts/cli.mjs';
 import { ContraClient } from '../scripts/contra-client.mjs';
@@ -128,7 +128,9 @@ test('draft receipts are scoped to login, tool, id and earliest expiry, and cont
     assert.equal(drafts.record('thing_prepare', preview), undefined);
   }
   assert.equal(drafts.record('thing_prepare', { draftId: 'unique-id', label: 'preview-canary' }), now + 900000);
-  assert.doesNotMatch(fs.readFileSync(draftsPath(tokenPath), 'utf8'), /unique-id|preview-canary|fake-client/);
+  const folder = draftsPath(tokenPath);
+  const stored = fs.readdirSync(folder).map((name) => name + fs.readFileSync(path.join(folder, name), 'utf8')).join();
+  assert.doesNotMatch(stored, /unique-id|preview-canary|fake-client/);
   assert.equal(drafts.claim('different_confirm', 'unique-id'), false);
   assert.equal(drafts.claim('thing_confirm', 'wrong-id'), false);
   drafts.record('thing_prepare', { draftId: 'early', expiresAt: new Date(now + 10).toISOString() });
@@ -231,4 +233,40 @@ test('account examples escape terminal controls and health rejects unexpected dr
       assert.doesNotMatch(result.stdout, /\x1b/);
     }
   }
+});
+
+test('one receipt is claimed by exactly one of several processes', async (t) => {
+  const { tokenPath } = harness(t);
+  const script = `import { openDrafts } from ${JSON.stringify(new URL('../scripts/drafts.mjs', import.meta.url).href)};
+    const drafts = openDrafts(${JSON.stringify(tokenPath)});
+    process.send('ready');
+    process.once('message', (at) => { while (Date.now() < at); process.send(drafts.claim('thing_confirm', 'd')); process.disconnect(); });`;
+  for (let round = 0; round < 5; round++) {
+    openDrafts(tokenPath).record('thing_prepare', { draftId: 'd' });
+    const children = [1, 2, 3].map(() => spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] }));
+    const results = [];
+    let ready = 0;
+    await Promise.all(children.map((child) => new Promise((resolve) => {
+      child.on('message', (message) => {
+        if (message !== 'ready') results.push(message);
+        else if (++ready === children.length) { const at = Date.now() + 20; children.forEach((one) => one.send(at)); }
+      });
+      child.on('exit', resolve);
+    })));
+    assert.equal(results.length, 3);
+    assert.equal(results.filter(Boolean).length, 1);
+  }
+});
+
+test('receipts opened before a claim cannot restore it, and an older receipt file is replaced', (t) => {
+  const { tokenPath } = harness(t);
+  fs.writeFileSync(draftsPath(tokenPath), '{}');
+  const a = openDrafts(tokenPath), b = openDrafts(tokenPath);
+  assert.equal(a.claim('thing_confirm', 'one'), false);
+  a.record('thing_prepare', { draftId: 'one' });
+  a.record('thing_prepare', { draftId: 'two' });
+  assert.equal(a.claim('thing_confirm', 'one'), true);
+  b.record('thing_prepare', { draftId: 'three' });
+  assert.equal(b.claim('thing_confirm', 'one'), false);
+  assert.equal(b.claim('thing_confirm', 'two'), true);
 });

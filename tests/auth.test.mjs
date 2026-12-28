@@ -185,3 +185,44 @@ test('failed login never replaces the old file, and rejected issuers never reach
     assert.equal(fs.readFileSync(tokenPath, 'utf8'), concurrent ? changed : old);
   }
 });
+
+test('a damaged login is replaced only by the named account and stays unchanged on any failure', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'contra-damaged-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tokenPath = path.join(dir, 'token.json');
+  let requests = 0, during = () => {};
+  const fetchImpl = async (url, options) => {
+    requests++;
+    if (url.endsWith('oauth-protected-resource/mcp')) return json(resource);
+    if (url.includes('oauth-authorization-server')) return json(metadata);
+    if (url.endsWith('/register')) return json({ client_id: 'candidate' });
+    if (url.endsWith('/token')) return json({ access_token: 'candidate' });
+    const { id, method } = JSON.parse(options.body);
+    if (method === 'notifications/initialized') return new Response(null, { status: 202 });
+    during();
+    return json({ jsonrpc: '2.0', id, result: method === 'initialize' ? { protocolVersion: '2025-11-25', capabilities: { tools: {} } }
+      : { structuredContent: { visitor: { userAccount: { profile: { displayUsername: 'owner' } } } } } });
+  };
+  const authorize = async (url) => {
+    const params = new URL(url).searchParams;
+    const callback = new URL(params.get('redirect_uri'));
+    callback.searchParams.set('state', params.get('state'));
+    callback.searchParams.set('code', 'fixture');
+    await fetch(callback, { redirect: 'error' });
+    return true;
+  };
+  const login = (expectedUsername) => runAuth({ port: 0, tokenPath, fetchImpl, authorize, expectedUsername, log() {} });
+  for (const damaged of ['', '{}', '{"access_token":"cut']) {
+    fs.writeFileSync(tokenPath, damaged, { mode: 0o600 });
+    requests = 0;
+    await assert.rejects(login(), /damaged.*--expect/);
+    assert.equal(requests, 0);
+    await assert.rejects(login('someone'), /Signed in as @owner/);
+    during = () => fs.writeFileSync(tokenPath, `${damaged} `);
+    await assert.rejects(login('owner'), /changed/);
+    during = () => {};
+    fs.writeFileSync(tokenPath, damaged);
+    await login('owner');
+    assert.equal(JSON.parse(fs.readFileSync(tokenPath, 'utf8')).username, 'owner');
+  }
+});

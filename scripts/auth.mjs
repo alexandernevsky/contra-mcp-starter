@@ -117,7 +117,10 @@ export async function openBrowser(url) {
 }
 
 function savedLogin(file) {
-  return fs.existsSync(file) ? readToken(file) : undefined;
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return undefined;
+  const bytes = fs.readFileSync(file, 'utf8');
+  try { return { bytes, username: readToken(file).username }; }
+  catch { return { bytes, damaged: true }; }
 }
 
 export async function runAuth({ fetchImpl = fetch, authorize = openBrowser, tokenPath = defaultTokenPath(), port = Number(process.env.PORT ?? 4567), expectedUsername, log = console.log } = {}) {
@@ -125,6 +128,10 @@ export async function runAuth({ fetchImpl = fetch, authorize = openBrowser, toke
   tokenPath = path.resolve(tokenPath);
   assertWritable(tokenPath);
   const original = savedLogin(tokenPath);
+  // The owner of a damaged file is unknown, so the replacement account must be named.
+  if (original?.damaged && !expectedUsername) {
+    throw new Error(`The token file ${tokenPath} is damaged. To replace it, run: contra auth --expect=USERNAME. It stays unchanged until that account is verified.`);
+  }
   const pkce = createPkce();
   const state = crypto.randomBytes(32).toString('base64url');
   let metadata, clientId, username;
@@ -147,7 +154,7 @@ export async function runAuth({ fetchImpl = fetch, authorize = openBrowser, toke
     }
     // No global editor config is read or changed. The SDK owns only this file.
     // Fail before committing a login if the old approvals cannot be cleared.
-    fs.rmSync(draftsPath(tokenPath), { force: true });
+    fs.rmSync(draftsPath(tokenPath), { recursive: true, force: true });
     writeToken(tokenPath, { ...fields, client_id: clientId, token_endpoint: metadata.token_endpoint, resource: MCP_URL, username, created_at: new Date().toISOString() });
     return { verified: true };
   } });
@@ -174,5 +181,7 @@ export async function runAuth({ fetchImpl = fetch, authorize = openBrowser, toke
 }
 
 if (isMain(import.meta.url)) {
-  runAuth().catch((error) => { console.error(safeText(error.message)); process.exitCode = 1; });
+  // The CLI owns flag parsing, so npm run auth honours --expect and --help too.
+  // No top-level await: the CLI imports this module and would wait for it forever.
+  import('./cli.mjs').then(({ main }) => main(['auth', ...process.argv.slice(2)]));
 }
