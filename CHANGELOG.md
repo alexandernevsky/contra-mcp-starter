@@ -1,7 +1,9 @@
 # Changelog
 
-## 1.2.0 — unreleased
+## 1.2.0 — 2026-12-28
 
+- Read JSON results that arrive next to resource links. Store each approval receipt in its own file so only one process can claim it. Allow login over a damaged token file only with `--expect`.
+- Document the observed limits for media, embeds and lists. Add a diagram and a folder guide to both READMEs.
 - Add the `contra` binary, package exports, live catalog discovery and separate read, prepare, confirm and auth commands.
 - Check the OAuth resource, issuer, PKCE and token endpoint. Verify identity before saving, reject concurrent login changes and use a user configuration directory for installed packages.
 - Avoid replaying writes after a 401 or session 404. Retry reads once per recovery path. Ignore late handshakes and suppress failed response bodies.
@@ -10,7 +12,7 @@
 - Require `--include-drafts` in the projects example and a nonempty changes object in the service example.
 - Restrict package files, add an optional Git history check and test package installation and push rejection offline.
 
-## 1.1.0 — unreleased
+## 1.1.0 — 2026-10-27, not released separately
 
 - Document native remote OAuth for Codex, Claude Code/Desktop and Cursor. Remove the incorrect stdio launcher and static-token default; stop modifying global editor configuration.
 - Verify OAuth state and PKCE, bind callbacks to loopback, bound callback waiting, suppress untrusted error text and report failures with a nonzero exit status.

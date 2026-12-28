@@ -6,6 +6,29 @@ A zero-dependency Node.js client, OAuth helper and content templates for working
 
 **For Codex and other OAuth-capable AI clients, connect directly to `https://contra.com/mcp`.** This repository is useful for JavaScript scripts, repeatable content workflows and local tests. It is a client library, **not a stdio MCP server**.
 
+## How it fits together
+
+```mermaid
+flowchart LR
+  you[You] --> client[AI client<br/>Codex, Claude, Cursor]
+  you --> cli[This toolkit<br/>CLI and JavaScript SDK]
+  client -->|OAuth| mcp[contra.com/mcp]
+  cli -->|OAuth| mcp
+  mcp --> prepare[prepare<br/>server draft, 15 minutes]
+  prepare --> review{You approve<br/>the preview}
+  review -->|yes| confirm[confirm]
+  review -->|no| prepare
+  confirm --> profile[Contra profile]
+```
+
+| Path | What is inside |
+| --- | --- |
+| `scripts/` | The client, OAuth, the `contra` command and small examples |
+| `templates/` | Example copy for a profile, services and a case study |
+| `tests/`, `checks/` | Offline tests, the privacy check and the release check |
+| `docs/VERIFICATION.md` | What was tested, when, and what was not |
+| `AGENTS.md`, `PROMPTS.md` | Rules and prompts for an AI agent |
+
 ## Connect Codex
 
 Use a current Codex installation with remote MCP and OAuth support:
@@ -142,7 +165,22 @@ Treat arrays and content blocks as full replacements unless the current schema s
 
 The official [Contra MCP page](https://contra.com/features/mcp) describes profile/portfolio workflows, services, hiring, messaging, invoices and payment links. Do not hardcode a tool count: `tools/list` for the authenticated account is authoritative. The older README's “119 tools” was a historical observation, not a compatibility contract.
 
-Claims about video covers, profile tags, slug formats and editing community posts also need live-schema verification. The original toolkit observed restrictions in these areas; do not assume a missing capability forever, invent an API, or silently fall back to browser writes.
+Claims about profile tags, slug formats and editing community posts also need live-schema verification. Do not assume a missing capability forever, invent an API, or silently fall back to browser writes.
+
+### Media in a case study
+
+Observed on December 28, 2026, while publishing case studies through the official connector and the web editor:
+
+- `content` accepts Markdown. Images load from public URLs. YouTube and Vimeo links on their own line become embeds.
+- Sending `content` replaces the whole body. An uploaded video or another embed does not survive, so edit such a body in the web editor and leave `content` out of the update. Other fields can still be changed through MCP.
+- The connector has no media upload. Add your own video files and a video cover in the web editor.
+- The web editor shows a live embed only for hosts that Contra allows. A `*.framer.app` page works. A custom domain becomes a link card.
+- MCP accepts up to five tools and a 300-character description. The web editor asks for at most three tools, one industry and a shorter summary before it publishes changes. Staying within the editor's limits keeps both routes open.
+- `list_portfolio_projects` returns up to 25 items and has no cursor. Compare the result with `totalCount`.
+
+These are observations, not a contract. Check the live schema first.
+
+### Checks
 
 See [verification notes](docs/VERIFICATION.md) for the dated evidence and limitations. `npm test` is offline; `npm run health` is a separate live read-only check and returns only counts and verification flags. `npm run projects` requests published projects with a limit of 25. Add `-- --include-drafts` to include drafts. Health requests up to 10.
 
